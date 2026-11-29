@@ -13,6 +13,7 @@ from .__main__ import check
 from .history import check_id, connect, provider_event, rejected_checks
 from .source import Archive
 from .examples import DATA, PROJECT
+from .submit import Submitter
 
 
 REQUEST_INTERVAL_SECONDS = 0.2
@@ -76,6 +77,10 @@ def main():
     parser = argparse.ArgumentParser(description='Проверка решений из архива через Qwen ФКН')
     parser.add_argument('pair', help='ID пары из архива или all',
                         default='1-2', nargs='?')
+    parser.add_argument('--submit', action='store_true',
+                        help='сразу отправлять подтверждённые контртесты через client.py')
+    parser.add_argument('--submit-interval', type=float, default=60,
+                        help='минимум секунд между отправками')
     args = parser.parse_args()
     state = PROJECT / 'campaign'
     archive = Archive(DATA / 'problems.zip')
@@ -85,7 +90,21 @@ def main():
         token_file = PROJECT / '.secrets/participant.token'
     os.environ.setdefault('HACK_TOKEN_FILE', str(token_file))
     batch = args.pair == 'all'
+    submitter = None
+
+    def send(wait):
+        if submitter is None:
+            return
+        try:
+            outcome = submitter.submit(wait=wait)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            outcome = {'status': 'error', 'reason': str(error)}
+        print('Отправка:', json.dumps(outcome, ensure_ascii=False), flush=True)
+
     try:
+        if args.submit:
+            submitter = Submitter(DATA / 'problems.zip', state, client=PROJECT / 'client.py',
+                                  interval=args.submit_interval)
         state.mkdir(parents=True, exist_ok=True)
         with (state / 'contest.lock').open('a') as lock, closing(sqlite3.connect(state / 'quota.sqlite3')) as db:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -115,7 +134,10 @@ def main():
                     print(f'Запрос Qwen для {pair.id}, попытка {attempt + 1}', flush=True)
                     verdict = run_pair(pair, state, attempt)
                     if verdict == 'error':
+                        send(wait=True)
                         return 1
+                    if verdict == 'candidate':
+                        send(wait=False)  # also records auto_review rejections before the check below
                     if verdict == 'format_error':
                         if batch and attempt < 2:
                             retry.append(pair)
@@ -123,8 +145,8 @@ def main():
                         else:
                             incomplete.append(pair.id)
                         continue
-                    if verdict == 'match' or (verdict == 'candidate' and batch
-                                              and not saved_candidate(pair, state)):
+                    if verdict in ('match', 'invalid_input', 'inconclusive') or (
+                            verdict == 'candidate' and batch and not saved_candidate(pair, state)):
                         retry.append(pair)
                     elif verdict != 'candidate':
                         incomplete.append(pair.id)
@@ -133,6 +155,7 @@ def main():
                     break
             if pending:
                 print('Контртест пока не найден:', ', '.join(pair.id for pair in pending))
+            send(wait=True)
         if incomplete:
             print('Требуют повторной проверки:', ', '.join(incomplete))
             return 3

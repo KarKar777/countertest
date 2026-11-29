@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from harness import batch, history
+from harness import auto_review, batch, history
 from harness.source import Archive
 from harness.submit import Submitter
 
@@ -39,17 +39,30 @@ class SubmitTest(unittest.TestCase):
         self.client = self.client_dir / 'client.py'
         self.client.write_text(FAKE_CLIENT)
 
+        # Synthetic statements are unknown to auto_review; decide by the input bytes instead.
+        reviewer = patch('harness.auto_review.review', side_effect=self.fake_review)
+        reviewer.start()
+        self.addCleanup(reviewer.stop)
+
+    @staticmethod
+    def fake_review(pair, data, result):
+        if data.startswith(b'ok'):
+            return auto_review.Review(False, 'Ответ решения допустим по условию.')
+        if data.startswith(b'?'):
+            return None
+        return auto_review.Review(True, 'Ответ решения не прошёл независимую проверку.', 'Формат проверен.')
+
     def tearDown(self):
         self.tmp.cleanup()
 
-    def candidate(self, pair_id, data, *, live=True, status='validated'):
+    def candidate(self, pair_id, data, *, live=True, status='validated', solution='ok'):
         pair = Archive(self.archive).pair(pair_id)
         settings = {'test': 1}
         key = history.check_id(pair, data, settings)
         owner, _ = history.reserve(self.state, key, pair.id, data)
         history.save(self.state, key, owner, {
             'settings': settings, 'verdict': 'candidate', 'input_status': status,
-            'reference': {'status': 'ok'}, 'solution': {'status': 'ok'}, 'reason': 'Output mismatch'})
+            'reference': {'status': 'ok'}, 'solution': {'status': solution}, 'reason': 'Output mismatch'})
         history.provider_event(self.state, {'pair': pair.id, 'id': key, 'verdict': 'candidate', 'mock': not live})
         return key
 
@@ -73,11 +86,18 @@ class SubmitTest(unittest.TestCase):
         self.assertEqual(self.calls()[-1]['members'], {'90-1.in': '2\n', '91-1.in': '3\n'})
         self.assertEqual(len(self.calls()), 2)
 
-    def test_only_live_validated_candidates_are_sent(self):
+    def test_only_live_confirmed_candidates_are_sent(self):
         self.candidate('90-1', b'2\n', live=False)
-        self.candidate('91-1', b'3\n', status='review_required')
+        self.candidate('91-1', b'ok\n')
         self.assertEqual(self.submitter().submit()['reason'], 'no_candidates')
-        self.assertEqual(self.submitter(unvalidated=True).submit()['pairs'], ['91-1'])
+        # auto_review's rejection is recorded, so the search treats the pair as open again.
+        with history.connect(self.state) as db:
+            self.assertEqual(len(history.rejected_checks(self.state, db)), 1)
+
+    def test_crash_on_validated_input_is_sent_without_answer_check(self):
+        self.candidate('90-1', b'?crash\n', solution='runtime_error')
+        self.candidate('91-1', b'?unknown\n', status='review_required', solution='runtime_error')
+        self.assertEqual(self.submitter().submit()['pairs'], ['90-1'])
 
     def test_rejected_candidate_is_dropped(self):
         key = self.candidate('90-1', b'2\n')

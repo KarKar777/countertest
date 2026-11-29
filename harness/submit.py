@@ -1,9 +1,10 @@
 """Automatic submission of found counter-tests through the organizers' client.py
 (repository root, or private/client.py).
 
-Each submission is cumulative: one ZIP with the best live-Qwen candidate for every
-pair found so far, built by the regular bundle path (history bytes, SHA-256 and the
-live Qwen event are re-checked). A ZIP is sent only when its content differs from
+Each submission is cumulative: one ZIP with the best confirmed live-Qwen candidate for
+every pair found so far. Confirmation is the same as in ./run.sh bundle (auto_review),
+and the ZIP is built by harness.bundle (history bytes, SHA-256 and the live Qwen event
+are re-checked). A ZIP is sent only when its content differs from
 the last successful submission and the minimum interval has passed.
 
     python3 -m harness.submit --archive private/problems.zip --state campaign            # send now
@@ -21,7 +22,8 @@ import sys
 import time
 import uuid
 
-from . import bundle, collect
+from . import auto_review, bundle, collect, history
+from .pack import load_reviews
 
 
 def default_client():
@@ -41,14 +43,12 @@ def output(**fields):
 
 
 class Submitter:
-    def __init__(self, archive, state, *, client=None, interval=DEFAULT_INTERVAL,
-                 unvalidated=False, dry_run=False):
+    def __init__(self, archive, state, *, client=None, interval=DEFAULT_INTERVAL, dry_run=False):
         self.archive = Path(archive)
         self.state = Path(state)
         self.history = self.state / 'history.sqlite3'
         self.client = Path(client) if client else default_client()
         self.interval = interval
-        self.unvalidated = unvalidated
         self.dry_run = dry_run
         self.directory = self.state / 'submissions'
         if not dry_run and not self.client.is_file():
@@ -63,22 +63,37 @@ class Submitter:
         return db
 
     def manifest(self):
-        """Auto-confirmed entries: live Qwen candidate, reference ok, validator passed."""
+        """Entries confirmed the same way as ./run.sh bundle, plus validated crash/timeout cases.
+
+        auto_review recomputes the correct answer independently. It cannot judge a run where
+        the solution crashed or exceeded the CPU limit, so such a candidate is accepted when the
+        statement's validator admitted the input and the reference finished normally.
+        """
         if not self.history.is_file():
             return []
-        entries = []
-        for item in collect.collect(self.archive, self.history)['checks']:
-            validated = item['details']['input_status'] == 'validated'
-            if not validated and not self.unvalidated:
-                continue
-            failure = item['failure'].strip() or 'Вывод решения расходится с эталоном'
-            item = {key: item[key] for key in ('pair', 'id', 'sha256', 'origin')}
-            item.update(
-                confirmed=True, failure=failure,
-                validity=('Вход прошёл валидатор условия.' if validated else
-                          'Валидатора нет; отправлено автоматически с --submit-unvalidated.'))
-            entries.append(item)
-        return entries
+        reviews = {}
+        for path in sorted(self.state.glob('review-*.json')):
+            reviews.update((item['id'], item) for item in load_reviews(path) if item.get('confirmed') is True)
+        if (self.state / 'review.json').is_file():
+            reviews.update((item['id'], item) for item in load_reviews(self.state / 'review.json'))
+
+        def decide(pair, data, result):
+            decision = auto_review.review(pair, data, result)
+            status = result.get('solution', {}).get('status')
+            if (decision is None and result.get('input_status') == 'validated'
+                    and result.get('reference', {}).get('status') == 'ok'
+                    and status in ('runtime_error', 'cpu_timeout')):
+                return auto_review.Review(True, f'Эталон завершился, решение получило {status}.',
+                                          'Вход прошёл валидатор условия.')
+            return decision
+
+        rejections = {}
+        manifest = collect.collect(self.archive, self.history, reviews,
+                                   review_candidate=decide, rejections=rejections)
+        for identifier, (_, reason) in rejections.items():
+            history.reject(self.state, identifier, reason)
+        return [{key: item[key] for key in ('pair', 'id', 'sha256', 'origin', 'confirmed', 'validity', 'failure')}
+                for item in manifest['checks'] if item['confirmed'] is True]
 
     def _last(self, db):
         return db.execute("SELECT time, checks FROM submissions WHERE status='submitted' "
@@ -111,12 +126,12 @@ class Submitter:
             if not wait:
                 return {'status': 'deferred', 'reason': 'interval', 'seconds': round(delay)}
             time.sleep(delay)
-        manifest_path = self.directory / 'auto-manifest.json'
-        manifest_path.write_text(json.dumps({'format': 'harness-review-v1', 'checks': entries},
-                                            ensure_ascii=False, indent=2), encoding='utf-8')
+        manifest = {'format': 'harness-review-v1', 'checks': entries}
+        (self.directory / 'auto-manifest.json').write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
         digest = hashlib.sha256(checks.encode()).hexdigest()[:16]
         archive = self.directory / f'submission-{digest}.zip'
-        count, size = bundle.make_bundle(manifest_path, self.history, archive)
+        count, size = bundle.write_bundle(manifest, self.history, archive)
         zip_sha = hashlib.sha256(archive.read_bytes()).hexdigest()
         pairs = [e['pair'] for e in entries]
         if self.dry_run:
@@ -144,8 +159,6 @@ def add_arguments(parser, prefix=''):
                         help='official client.py (default: HACK_CLIENT, ./client.py, private/client.py)')
     parser.add_argument(f'--{prefix}submit-interval', type=float, default=DEFAULT_INTERVAL,
                         help='minimum seconds between submissions')
-    parser.add_argument(f'--{prefix}submit-unvalidated', action='store_true',
-                        help='also send candidates for statements without an input validator')
 
 
 def main(argv=None):
@@ -158,7 +171,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         submitter = Submitter(args.archive, args.state, client=args.client, interval=args.submit_interval,
-                              unvalidated=args.submit_unvalidated, dry_run=args.dry_run)
+                              dry_run=args.dry_run)
         result = submitter.submit(wait=args.wait)
     except (OSError, ValueError, sqlite3.Error) as error:
         output(status='error', reason=str(error))

@@ -224,8 +224,7 @@ def main(argv=None):
             args.submitter = None
             if args.auto_submit and args.reject_attempt is None:
                 args.submitter = auto_submit.Submitter(
-                    args.archive, args.state, client=args.client, interval=args.submit_interval,
-                    unvalidated=args.submit_unvalidated)
+                    args.archive, args.state, client=args.client, interval=args.submit_interval)
             with closing(sqlite3.connect(directory / (key + '.sqlite3'))) as db:
                 return run(args, db)
     except BlockingIOError:

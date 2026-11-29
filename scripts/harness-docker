@@ -13,5 +13,5 @@ TTY=""
 # bubblewrap needs to create namespaces inside the container.
 exec docker run --rm $TTY --privileged \
   -v "$ROOT":/repo -w /repo \
-  -e QWEN_API_KEY -e HACK_TOKEN -e HACK_TOKEN_FILE -e QWEN_BASE_URL -e HACK_STATE -e HACK_CLIENT \
+  -e QWEN_API_KEY -e HACK_TOKEN -e HACK_TOKEN_FILE -e QWEN_BASE_URL -e HACK_STATE -e HACK_CLIENT -e HACK_SERVER \
   --entrypoint python3 "$IMAGE" -m "${HARNESS_MODULE:-harness}" "$@"

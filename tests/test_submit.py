@@ -17,7 +17,7 @@ log = Path(__file__).with_name("calls.jsonl")
 with zipfile.ZipFile(sys.argv[2]) as z:
     members = {name: z.read(name).decode() for name in z.namelist()}
 with log.open("a") as out:
-    out.write(json.dumps({"argv": sys.argv[1:2], "members": members}) + "\\n")
+    out.write(json.dumps({"argv": sys.argv[1:2], "key_flag": sys.argv[3], "members": members}) + "\\n")
 print("accepted")
 sys.exit(int(Path(__file__).with_name("fail").exists()))
 '''
@@ -64,7 +64,9 @@ class SubmitTest(unittest.TestCase):
         self.candidate('90-1', b'2\n')
         result = self.submitter().submit()
         self.assertEqual((result['status'], result['pairs']), ('submitted', ['90-1']))
-        self.assertEqual(self.calls()[-1], {'argv': ['submit'], 'members': {'90-1.in': '2\n'}})
+        self.assertEqual(self.calls()[-1]['members'], {'90-1.in': '2\n'})
+        self.assertEqual(self.calls()[-1]['argv'][0], 'submit')
+        self.assertEqual(self.calls()[-1]['key_flag'], '--key')
         self.assertEqual(self.submitter().submit()['reason'], 'already_submitted')
         self.candidate('91-1', b'3\n')
         self.assertEqual(self.submitter().submit()['pairs'], ['90-1', '91-1'])

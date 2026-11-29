@@ -1,4 +1,5 @@
-"""Automatic submission of found counter-tests through the organizers' client.py.
+"""Automatic submission of found counter-tests through the organizers' client.py
+(repository root, or private/client.py).
 
 Each submission is cumulative: one ZIP with the best live-Qwen candidate for every
 pair found so far, built by the regular bundle path (history bytes, SHA-256 and the
@@ -18,11 +19,19 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 
 from . import bundle, collect
 
 
-DEFAULT_CLIENT = Path('private/client.py')
+def default_client():
+    # The official client is committed at the repository root; private/ is the older location.
+    for path in (Path('client.py'), Path('private/client.py')):
+        if path.is_file():
+            return path
+    return Path('client.py')
+
+
 DEFAULT_INTERVAL = 60
 CLIENT_TIMEOUT = 300
 
@@ -32,12 +41,12 @@ def output(**fields):
 
 
 class Submitter:
-    def __init__(self, archive, state, *, client=DEFAULT_CLIENT, interval=DEFAULT_INTERVAL,
+    def __init__(self, archive, state, *, client=None, interval=DEFAULT_INTERVAL,
                  unvalidated=False, dry_run=False):
         self.archive = Path(archive)
         self.state = Path(state)
         self.history = self.state / 'history.sqlite3'
-        self.client = Path(client)
+        self.client = Path(client) if client else default_client()
         self.interval = interval
         self.unvalidated = unvalidated
         self.dry_run = dry_run
@@ -113,7 +122,10 @@ class Submitter:
         if self.dry_run:
             return {'status': 'dry_run', 'zip': str(archive), 'pairs': pairs, 'bytes': size}
         try:
-            child = subprocess.run([sys.executable, str(self.client.resolve()), 'submit', str(archive.resolve())],
+            # Same ZIP -> same Idempotency-Key, so a retried upload is not counted twice.
+            command = [sys.executable, str(self.client.resolve()), 'submit', str(archive.resolve()),
+                       '--key', str(uuid.UUID(zip_sha[:32]))]
+            child = subprocess.run(command,
                                    cwd=self.client.resolve().parent, capture_output=True, text=True,
                                    timeout=CLIENT_TIMEOUT)
             status = 'submitted' if child.returncode == 0 else 'client_error'
@@ -127,8 +139,9 @@ class Submitter:
 
 
 def add_arguments(parser, prefix=''):
-    parser.add_argument(f'--{prefix}client', type=Path, default=Path(os.environ.get('HACK_CLIENT', DEFAULT_CLIENT)),
-                        help='official client.py (default: private/client.py or HACK_CLIENT)')
+    parser.add_argument(f'--{prefix}client', type=Path,
+                        default=Path(os.environ['HACK_CLIENT']) if os.environ.get('HACK_CLIENT') else None,
+                        help='official client.py (default: HACK_CLIENT, ./client.py, private/client.py)')
     parser.add_argument(f'--{prefix}submit-interval', type=float, default=DEFAULT_INTERVAL,
                         help='minimum seconds between submissions')
     parser.add_argument(f'--{prefix}submit-unvalidated', action='store_true',

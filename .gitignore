@@ -1,17 +1,12 @@
 __pycache__/
 *.py[cod]
-.harness/
-.hack/
-campaign/
-local/
-private/
-.secrets/
-.env
-*.token
-*.zip
-*.in
 *.sqlite3*
-client.py
+# Ключ команды и локальные секреты (client.py читает .secrets/participant.token)
+.secrets/
+*.token
+.env
+# Локальный мусор и копии материалов, которые уже лежат в private/problems.zip
 .DS_Store
 problems/
 *.pdf
+local/

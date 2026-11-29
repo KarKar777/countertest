@@ -35,7 +35,7 @@ import time
 import fcntl
 
 from . import auto_review, checker, history, provider, runner, strategies
-from .__main__ import check, run_generator
+from .__main__ import GeneratorDeadline, check, run_generator
 from .examples import DATA, PROJECT
 from .final import run_initial_sampling
 from .source import Archive
@@ -330,9 +330,15 @@ def stress_run(pair, source, repeat, campaign, hypothesis, sandbox=None, event=N
             rejected = set(history.rejected_checks(campaign, db))
     for seed in range(repeat):
         if time.monotonic() >= deadline:
+            if last is None:
+                raise GeneratorDeadline('Время стресса истекло до первого seed')
             break
         try:
             data = run_generator(strategies.seeded(source, seed).encode(), sandbox.backend if sandbox else None)
+        except GeneratorDeadline:
+            if last is None:
+                raise
+            break
         except provider.ProviderError as error:
             counts['generator_error'] += 1
             errors[str(error)] += 1
@@ -446,6 +452,9 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
             if strategy.response_format == 'generator':
                 data = run_generator(data)
             result = check(pair, data, campaign, True, hypothesis, sandbox=state.prepared, event=event)
+    except GeneratorDeadline as error:
+        history.provider_event(campaign, {**event, 'verdict': 'deadline', 'reason': str(error)})
+        return Outcome('attempt', pair.id, strategy, 'deadline', str(error), seconds=time.monotonic() - started)
     except provider.ProviderError as error:
         text = str(error)
         verdict = 'format_error' if isinstance(error, provider.CompletionFormatError) else 'provider_error'
@@ -960,7 +969,7 @@ class Hunt:
         verdict = {'match': 'не сломалось (ответы совпали)', 'candidate': '★ РАСХОЖДЕНИЕ', 'invalid_input': 'вход недопустим',
                    'duplicate': 'повтор уже проверенного входа',
                    'format_error': 'плохой ответ Qwen', 'provider_error': 'ошибка API',
-                   'generator_error': 'генератор упал', 'inconclusive': 'неясно'}.get(outcome.verdict, outcome.verdict)
+                   'deadline': 'достигнут лимит этапа', 'generator_error': 'генератор упал', 'inconclusive': 'неясно'}.get(outcome.verdict, outcome.verdict)
         result = outcome.result or {}
         timing = ''
         if result.get('solution'):

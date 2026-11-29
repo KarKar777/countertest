@@ -96,6 +96,10 @@ def check(pair, data, state, semantics, hypothesis, sandbox=None, event=None):
     return done(verdict, reason)
 
 
+class GeneratorDeadline(provider.ProviderError):
+    """The supervisor has too little wall time left to start the generator."""
+
+
 def run_generator(source, sandbox=None):
     # Qwen sometimes puts a complete one-integer input in the generator field.
     if re.fullmatch(rb'[+-]?[0-9]+(?:\r?\n)?', source):
@@ -104,6 +108,8 @@ def run_generator(source, sandbox=None):
         result = (sandbox or runner.Sandbox()).run(source, 'py', b'', 5, 256, output_limit=INPUT_LIMIT + 1)
     except OSError:
         raise runner.Unavailable('Среда запуска генератора недоступна') from None
+    if result.status == 'wall_timeout' and result.elapsed_ms == 0 and result.stderr == b'Insufficient search time remaining':
+        raise GeneratorDeadline('Недостаточно времени до дедлайна для запуска следующего seed')
     if result.status != 'ok':
         tail = result.stderr.decode('utf-8', errors='replace').strip().splitlines()[-1:] or ['']
         raise provider.ProviderError(f'Генератор завершился со статусом {result.status}: {tail[0][:200]}')

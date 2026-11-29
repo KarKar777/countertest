@@ -74,7 +74,7 @@ class Outcome:
     seconds: float = 0.0
     data: bytes = b''
     result: dict = None
-    confirmation: tuple = None     # (status, reason, source): confirmed | rejected | unconfirmed
+    confirmation: tuple = None     # (status, reason, source): confirmed | rejected
     findings: list = None
     fatal: str = ''
     hint: str = ''                 # what was asked of Qwen (shown in the terminal)
@@ -187,7 +187,11 @@ def validator_agent(pair, data, generator_source, args):
 
 
 def confirm(pair, data, result, generator_source, args):
-    """(status, reason, source): status is confirmed / rejected / unconfirmed."""
+    """(status, reason, source): confirmed or rejected — never a manual step.
+
+    When admissibility cannot be proven automatically the input is sent anyway: the judge's
+    verdict (polled after submission) rejects it and reopens the pair if it was wrong.
+    """
     decision = auto_review.review(pair, data, result)
     if decision is not None:
         return ('confirmed' if decision.confirmed else 'rejected'), decision.reason, 'auto_review'
@@ -198,11 +202,12 @@ def confirm(pair, data, result, generator_source, args):
         return 'confirmed', 'Вход прошёл валидатор, вывод решения отклонён чекером', 'validator'
     known = sha256(pair.statement.encode()).hexdigest() in checker.VALIDATORS
     if known:
-        return 'unconfirmed', result.get('input_status_detail') or 'Валидатор требует ручной проверки', 'validator'
+        detail = result.get('input_status_detail') or 'валидатор не смог проверить всё'
+        return 'confirmed', f'Отправляю без полной проверки ({detail}); решит джадж', 'unverified'
     try:
         valid, reason = validator_agent(pair, data, generator_source, args)
     except provider.ProviderError as error:
-        return 'unconfirmed', f'Агент-валидатор недоступен: {error}', 'agent'
+        return 'confirmed', f'Агент-валидатор недоступен ({error}); решит джадж', 'unverified'
     return ('confirmed' if valid else 'rejected'), f'Агент-валидатор: {reason}', 'agent'
 
 
@@ -565,14 +570,12 @@ class Hunt:
                 if source != 'auto_review':
                     record_review(self.campaign, state.pair, outcome.result, outcome.data, reason)
                 state.done, state.note = 'found', f'{strategy.label}: {reason}'
-                self.console.line(f'{state.pair.id:<5}   ✔ ПОДТВЕРЖДЁН: {reason}. Вход: {outcome.result.get("candidate")}')
+                mark = '➜ ОТПРАВЛЯЮ (проверит джадж)' if source == 'unverified' else '✔ ПОДТВЕРЖДЁН'
+                self.console.line(f'{state.pair.id:<5}   {mark}: {reason}. Вход: {outcome.result.get("candidate")}')
                 self.submit_pending = True
             elif status == 'rejected':
                 history.reject(self.campaign, outcome.result['id'], reason)
                 self.console.line(f'{state.pair.id:<5}   ✘ отклонён: {reason}')
-            else:
-                self.console.line(f'{state.pair.id:<5}   ? нужна ручная проверка: {reason}')
-                state.note = f'есть кандидат на ручную проверку: {outcome.result.get("candidate")}'
         if not state.done and self.args.attempts and state.attempts >= self.args.attempts and state.in_flight == 0:
             state.done = 'exhausted'
 

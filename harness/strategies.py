@@ -54,12 +54,6 @@ POOL = (
     Strategy('two', 'WA', 'два-три объекта', 'Ровно два или три объекта в самой неудобной конфигурации.' + S),
     Strategy('signs', 'WA', 'знаки', 'Смесь отрицательных, нулевых и положительных значений, если разрешено.' + S),
     Strategy('dup-order', 'WA', 'дубли+порядок', 'Равные значения в разных позициях: выбор среди равных и устойчивость.' + S),
-    # Stress: one generator, many seeds.
-    Strategy('stress', 'WA', 'стресс', 'Генератор случайных маленьких тестов (размеры до 8, значения до 10).' + STRESS,
-             'generator', 5.0, repeat=40),
-    Strategy('stress-edge', 'WA', 'стресс границ',
-             'Генератор случайных маленьких тестов со значениями у границ диапазонов и повторами.' + STRESS,
-             'generator', 3.0, repeat=40),
     # Wrong answer, large inputs.
     Strategy('overflow', 'WA', 'переполнение', 'Суммы или произведения выходят за int32 в решении.' + L, 'generator', 1.5),
     Strategy('precision', 'WA', 'точность', 'Вещественные вычисления: погрешность или eps меняют ответ.' + L, 'generator', 0.7),
@@ -97,10 +91,6 @@ REVIEW_MODES = {
     'generator': Strategy('review-generator', 'WA', 'генератор по коду',
                           'Построй один воспроизводимый допустимый вход нужной длины. '
                           'Проверь математический признак, из-за которого ответы различаются.', 'generator'),
-    'stress': Strategy('review-stress', 'WA', 'перебор по коду',
-                       'Варьируй только свойство, которое выделил ревьюер. '
-                       'Выбирай небольшие входы, для которых можно посчитать ответ перебором.' + STRESS,
-                       'generator', repeat=12),
     'benchmark': Strategy('review-benchmark', 'TL', 'сложность по коду',
                           'Построй допустимый вход, на котором частота дорогой операции максимальна. '
                           'Сопоставь сложность решения и эталона.', 'generator'),
@@ -128,15 +118,8 @@ def weights_for(pair, findings, focus=None):
     return kind
 
 
-STRESS_SHARE = 0.25   # one stress request runs 40 tests, so it gets a fixed share of its own
-
-
 def choose(pair, rng, findings=(), recent=(), focus=None):
-    """Stress with a fixed share; otherwise a kind by its share, then a strategy of that kind."""
-    stress = [s for s in POOL if s.repeat > 1 and s.key not in recent[-1:]]
-    explored = {s.kind for s in (*POOL, REVIEW) if s.key in recent} >= set(KINDS)
-    if stress and (explored or focus) and focus in (None, 'WA') and rng.random() < STRESS_SHARE:
-        return rng.choices(stress, weights=[s.weight for s in stress], k=1)[0]
+    """Pick a single-input strategy after the initial random sampling stage."""
     kinds = weights_for(pair, findings, focus)
     options = list(POOL) + ([REVIEW] if findings else [])
     blocked = set(recent[-3:])

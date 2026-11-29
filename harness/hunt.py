@@ -15,6 +15,7 @@ Pipeline for one pair:
   5. submission (with --submit): cumulative ZIP through client.py, at most every 31 s.
 """
 import argparse
+from copy import copy
 from collections import Counter
 from contextlib import nullcontext
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -36,6 +37,7 @@ import fcntl
 from . import auto_review, checker, history, provider, runner, strategies
 from .__main__ import check, run_generator
 from .examples import DATA, PROJECT
+from .final import run_initial_sampling
 from .source import Archive
 from .submit import Submitter
 
@@ -212,7 +214,7 @@ def review_agent(pair, args):
                                    'Для каждой из максимум трёх находок назови строку и в explanation укажи '
                                    'первое расхождение вычислений, свойство допустимого входа и прогноз результата. '
                                    'Укажи test_mode: input для маленького случая, generator если нужна '
-                                   'строго заданная большая структура, stress для серии малых вариантов, '
+                                   'строго заданная большая структура, '
                                    'benchmark для сравнения времени вычислений. Разные допустимые ответы '
                                    'считай эквивалентными. Возвращай разные гипотезы без повторов.')
     except provider.ProviderError as error:
@@ -508,7 +510,8 @@ def record_review(campaign, pair, result, data, reason):
 
 
 class Hunt:
-    def __init__(self, args):
+    def __init__(self, args, *, sampling_only=False):
+        self.sampling_only = sampling_only
         self.args = args
         self.console = Console()
         self.gate = Gate(args.workers)
@@ -546,8 +549,9 @@ class Hunt:
             if key in confirmed:
                 state.done, state.note = 'found', 'подтверждённый контртест уже есть в истории'
         self.refresh_hacked(states, force=True)
-        self.recheck_pending(states)
-        self.load_tried(states)
+        if not self.sampling_only:
+            self.recheck_pending(states)
+            self.load_tried(states)
         return states
 
     def load_tried(self, states):
@@ -647,6 +651,8 @@ class Hunt:
             initial = [s for s in active if not s.sampled]
             if initial:
                 active = initial
+            elif self.sampling_only:
+                return None
         # One generation per pair: its next prompt must see the previous result.
         # Fewest attempts first keeps the search breadth-first across pairs.
         for state in sorted(active, key=lambda s: (s.attempts + s.in_flight, int(s.pair.id.split('-')[1]), int(s.pair.id.split('-')[0]))):
@@ -703,7 +709,8 @@ class Hunt:
             return self.search(Path(build_dir))
 
     def search(self, build_dir):
-        deadline = time.monotonic() + self.args.minutes * 60 if self.args.minutes else math.inf
+        deadline = min(getattr(self.args, 'deadline', math.inf),
+                       time.monotonic() + self.args.minutes * 60 if self.args.minutes else math.inf)
         self.args.generation_deadline = self.gate.deadline = deadline
         states = self.select_pairs()
         self.print_plan(states)
@@ -1017,8 +1024,8 @@ def parser():
                       help='параллельных запросов к Qwen (по умолчанию 2: сервер держит ~1 генерацию на ключ)')
     root.add_argument('--attempts', type=int, default=12,
                       help='попыток генерации на пару (по умолчанию 12; 0 — без лимита, пока не найдём)')
-    root.add_argument('--stress-tests', type=int, choices=range(1001), default=0, metavar='0..1000',
-                      help='число seed начального случайного генератора для каждой пары (0 отключает)')
+    root.add_argument('--stress-tests', type=int, choices=range(1, 1001), default=40, metavar='1..1000',
+                      help='максимум seed на пару в первые 30 секунд (по умолчанию 40)')
     root.add_argument('--wa-only', action='store_true', help='проверять математические ответы на малых входах')
     root.add_argument('--plan-first', action='store_true', help='сравнить два случая перед генерацией WA, до 8192 токенов')
     root.add_argument('--minutes', type=float, default=0, help='общий лимит времени, 0 — без лимита')
@@ -1040,6 +1047,24 @@ def parser():
     return root
 
 
+def run_phases(args, argv):
+    started = time.monotonic()
+    deadline = min(float(os.environ.get('HARNESS_SEARCH_DEADLINE', 'inf')),
+                   started + args.minutes * 60 if args.minutes else math.inf)
+    code = 0
+    if os.environ.get('HARNESS_FINAL_PHASE') != 'hypotheses':
+        code = run_initial_sampling(argv, deadline, os.environ)
+        if code == 130:
+            return code
+    if time.monotonic() >= deadline:
+        return code or 0
+    print('Переход к гипотезам.', flush=True)
+    remaining = copy(args)
+    remaining.stress_tests = 0
+    remaining.deadline = deadline
+    return Hunt(remaining).run()
+
+
 def main(argv=None):
     from pathlib import Path
     args = parser().parse_args(argv)
@@ -1058,7 +1083,7 @@ def main(argv=None):
     try:
         with (args.state / 'contest.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return Hunt(args).run()
+            return run_phases(args, list(sys.argv[1:] if argv is None else argv))
     except BlockingIOError:
         print('В этой копии уже запущен поиск (campaign/contest.lock).', file=sys.stderr)
         return 2

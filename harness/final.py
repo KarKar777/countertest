@@ -63,6 +63,22 @@ def run_until(command, deadline, env):
                 os.killpg(process.pid, signal.SIGKILL)
 
 
+SAMPLING_SECONDS = 30
+
+
+def run_initial_sampling(argv, deadline, env):
+    cutoff = min(deadline, time.monotonic() + SAMPLING_SECONDS)
+    print(f'Начальный стресс: общий лимит {SAMPLING_SECONDS} с для всех выбранных пар.', flush=True)
+    with tempfile.TemporaryDirectory(prefix='countertest-sampling-') as work:
+        code = run_until([sys.executable, '-m', 'harness.sampling', *argv], cutoff,
+                         {**env, 'HARNESS_SEARCH_DEADLINE': str(cutoff), 'HARNESS_SAMPLING_WORK': work})
+    if code is None:
+        print('Время стресса истекло. Сохранённые проверки доступны в истории.', flush=True)
+    elif code:
+        print(f'Начальный стресс завершился с кодом {code}.', flush=True)
+    return code
+
+
 def run(args, temporary, started):
     archive = prepare_archive(args.input, temporary).resolve()
     pairs = select(archive, args.tasks)
@@ -86,6 +102,12 @@ def run(args, temporary, started):
     result = 0
     with (state / 'final.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with (state / 'contest.lock').open('a') as sampling_lock:
+            fcntl.flock(sampling_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            code = run_initial_sampling([*pairs, *common, '--stress-tests', str(args.stress_tests),
+                                         '--no-skip-hacked'], deadline, env)
+        if code == 130:
+            return code
         for index, (task, selected) in enumerate(groups.items()):
             now = time.monotonic()
             start = started if index == 0 else now
@@ -93,13 +115,14 @@ def run(args, temporary, started):
             search_end = task_end - SUBMISSION_RESERVE
             print(f'Задача {task}: {", ".join(selected)}', flush=True)
             search = [sys.executable, '-m', 'harness.hunt', *selected, *common, '--submit',
-                      '--attempts', str(args.attempts), '--stress-tests', str(args.stress_tests), '--timeout', '45', '--no-skip-hacked',
+                      '--attempts', str(args.attempts), '--timeout', '45', '--no-skip-hacked',
                       '--minutes', str(max(.001, (search_end - now - 50) / 60))]
             if args.wa_only:
                 search.append('--wa-only')
             if args.plan_first:
                 search.append('--plan-first')
-            code = run_until(search, search_end, {**env, 'HARNESS_SEARCH_DEADLINE': str(search_end)})
+            code = run_until(search, search_end, {**env, 'HARNESS_SEARCH_DEADLINE': str(search_end),
+                                                  'HARNESS_FINAL_PHASE': 'hypotheses'})
             if code is None:
                 print('Бюджет поиска исчерпан. Отправляю сохранённые подтверждения.', flush=True)
             final = run_until([sys.executable, '-m', 'harness.submit', *common, '--client',
@@ -116,7 +139,7 @@ def main(argv=None):
     parser.add_argument('input', type=Path, help='ZIP, каталог задач или каталог одной задачи N/')
     parser.add_argument('tasks', nargs='*', help='номера задач или пар N-M; по умолчанию все')
     parser.add_argument('--state', type=Path, default=PROJECT / 'campaign' / 'final')
-    parser.add_argument('--stress-tests', type=int, choices=range(1001), default=40, metavar='0..1000',
+    parser.add_argument('--stress-tests', type=int, choices=range(1, 1001), default=40, metavar='1..1000',
                         help='сколько seed проверить перед гипотезами на каждой паре (по умолчанию 40)')
     parser.add_argument('--wa-only', action='store_true', help='проверять математические ответы на малых входах')
     parser.add_argument('--plan-first', action='store_true', help='предварительная проверка гипотез для WA')

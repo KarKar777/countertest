@@ -4,12 +4,14 @@ import json
 from pathlib import Path
 import random
 import tempfile
+import sys
+import time
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from harness import hunt, provider, runner, strategies
+from harness import final, hunt, provider, runner, strategies
 from harness.source import Archive
 
 
@@ -20,6 +22,32 @@ def make_archive(path):
             z.writestr(f'{task}/{task}-correct.py', 'print(2 * int(input()))\n')
         z.writestr('1/1-1.py', 'print(int(input()) + 1)\n')      # wrong unless n == 1
         z.writestr('2/2-1.py', 'print(2 * int(input()))\n')      # correct: never hacked
+
+
+class SamplingDeadlineTest(unittest.TestCase):
+    def test_slow_generator_is_stopped_and_search_resumes_once(self):
+        args = hunt.parser().parse_args([])
+        self.assertEqual(args.stress_tests, 40)
+        self.assertEqual(final.SAMPLING_SECONDS, 30)
+        run_until = final.run_until
+        with tempfile.TemporaryDirectory() as tmp:
+            late = Path(tmp) / 'late'
+            def slow_phase(command, end, env):
+                self.assertEqual(command[2], 'harness.sampling')
+                self.assertEqual(float(env['HARNESS_SEARCH_DEADLINE']), end)
+                code = f'import time; time.sleep(1); open({str(late)!r}, "w").close()'
+                return run_until([sys.executable, '-c', code], end, env)
+            with patch.object(final, 'SAMPLING_SECONDS', 0.2), patch.object(
+                    final, 'run_until', side_effect=slow_phase) as stage, patch.object(hunt, 'Hunt') as engine:
+                start = time.monotonic()
+                hunt.run_phases(args, [])
+                self.assertLess(time.monotonic() - start, 1)
+            stage.assert_called_once()
+            engine.return_value.run.assert_called_once()
+            self.assertEqual(engine.call_args.args[0].stress_tests, 0)
+            self.assertFalse(late.exists())
+        self.assertTrue(all(strategy.repeat == 1 for strategy in strategies.POOL))
+        self.assertTrue(all(strategy.repeat == 1 for strategy in strategies.REVIEW_MODES.values()))
 
 
 class HuntTest(unittest.TestCase):
@@ -46,6 +74,9 @@ class HuntTest(unittest.TestCase):
         args = hunt.parser().parse_args(['--archive', str(self.archive), '--state', str(self.root / 'campaign'),
                                          '--workers', '3', '--attempts', '4', '--seed', '1', '--no-review',
                                          *extra])
+        # Most engine tests isolate the post-sampling phase.
+        if '--stress-tests' not in extra:
+            args.stress_tests = 0
         args.no_review = not review
         args.archive, args.state = Path(args.archive), Path(args.state)
         args.state.mkdir(parents=True, exist_ok=True)

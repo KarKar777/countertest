@@ -109,14 +109,6 @@ class RadioTest(unittest.TestCase):
         self.assertEqual(verdict, 'inconclusive')
         self.assertIn('Эталон', reason)
 
-    def test_validator(self):
-        self.assertIsNone(radio.validate(b'3\n0 0\n0 1\n0 2\n'))
-        self.assertIsNone(radio.validate(b'3\r\n-10000 10000\r\n0 1\r\n0 2\r\n'))
-        for data in (b'2\n0 0\n0 1\n', b'3\n0 0\n0 1\n', b'3\n0 0\n0 0\n1 1\n',
-                     b'3\n0 0\n0 10001\n1 1\n', b'3\n0 0\n0 1.5\n1 1\n', b'3\n0 0\n0 1 2\n1 1\n'):
-            with self.subTest(data=data):
-                self.assertIsNotNone(radio.validate(data))
-
     def test_large_input_is_fast_enough(self):
         rng = random.Random(1)
         points = list({(rng.randint(-10**4, 10**4), rng.randint(-10**4, 10**4)) for _ in range(1300)})[:1200]

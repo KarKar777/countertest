@@ -90,12 +90,7 @@ class Submitter:
                        (identifier, json.dumps(answer, ensure_ascii=False)))
 
     def manifest(self):
-        """Entries confirmed the same way as ./run.sh bundle, plus validated crash/timeout cases.
-
-        auto_review recomputes the correct answer independently. It cannot judge a run where
-        the solution crashed or exceeded the CPU limit, so such a candidate is accepted when the
-        statement's validator admitted the input and the reference finished normally.
-        """
+        """Collect confirmed live candidates for the cumulative submission."""
         if not self.history.is_file():
             return []
         reviews = {}
@@ -104,19 +99,9 @@ class Submitter:
         if (self.state / 'review.json').is_file():
             reviews.update((item['id'], item) for item in load_reviews(self.state / 'review.json'))
 
-        def decide(pair, data, result):
-            decision = auto_review.review(pair, data, result)
-            status = result.get('solution', {}).get('status')
-            if (decision is None and result.get('input_status') == 'validated'
-                    and result.get('reference', {}).get('status') == 'ok'
-                    and status in ('runtime_error', 'cpu_timeout', 'memory_limit')):
-                return auto_review.Review(True, f'Эталон завершился, решение получило {status}.',
-                                          'Вход прошёл валидатор условия.')
-            return decision
-
         rejections = {}
         manifest = collect.collect(self.archive, self.history, reviews,
-                                   review_candidate=decide, rejections=rejections)
+                                   review_candidate=auto_review.review_candidate, rejections=rejections)
         for identifier, (_, reason) in rejections.items():
             history.reject(self.state, identifier, reason)
         return [{key: item[key] for key in ('pair', 'id', 'sha256', 'origin', 'confirmed', 'validity', 'failure')}

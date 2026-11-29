@@ -8,7 +8,7 @@ Pipeline for one pair:
   1. reviewer agent (once per pair, cached): static review of the solution -> suspicious lines;
   2. generator agent: a weighted random strategy from harness/strategies.py (WA/TL/RE),
      the reviewer's finding when chosen, and a digest of previous attempts;
-  3. local check: reference vs solution in the sandbox, validators and checkers;
+  3. local check: reference vs solution in the sandbox, then output checkers;
   4. confirmation: auto_review recomputes the answer for known statements; a crash or
      timeout on a validated input is accepted; for unknown statements a validator agent
      checks admissibility against the statement;
@@ -225,16 +225,16 @@ def review_agent(pair, args):
 
 
 def confirm(pair, data, result, generator_source, args, gate=None):
-    decision = auto_review.review(pair, data, result)
+    decision = auto_review.review_candidate(pair, data, result)
     if decision is not None:
         return ('confirmed' if decision.confirmed else 'rejected'), decision.reason, 'auto_review'
     digest = sha256(pair.statement.encode()).hexdigest()
     status = result.get('solution', {}).get('status')
-    if result.get('input_status') == 'validated':
-        if status in ('runtime_error', 'cpu_timeout', 'memory_limit'):
-            return 'confirmed', f'Вход прошёл валидатор, решение получило {status}', 'validator'
-        if digest in checker.JUDGES or digest in checker.CHECKERS:
-            return 'confirmed', result['reason'], 'checker'
+    if result.get('reference', {}).get('status') != 'ok':
+        return 'pending_review', 'Эталон не завершился успешно', 'pending'
+    if (status == 'ok' and result.get('input_status') == 'validated'
+            and (digest in checker.JUDGES or digest in checker.CHECKERS)):
+        return 'confirmed', result['reason'], 'checker'
     outputs = {role: result.get(role, {}).get('stdout', '') for role in ('reference', 'solution')}
     if status != 'ok' or len(data) + sum(len(value) for value in outputs.values()) > 20000:
         return 'pending_review', 'Недостаточно данных для полной проверки', 'pending'
@@ -412,19 +412,26 @@ def stress_run(pair, source, repeat, campaign, hypothesis, sandbox=None, event=N
 def attempt_job(state, strategy, custom, args, gate, campaign):
     pair = state.pair
     sampling = strategy.key == 'sampling'
-    hint = strategy.prompt if sampling else build_hint(state, strategy, custom)
+    specified = args.wa_only and args.hint_mode == 'generator' and custom and strategy.key == 'review-generator'
+    if specified:
+        hint = custom
+    elif sampling:
+        hint = strategy.prompt
+    else:
+        hint = build_hint(state, strategy, custom)
+    display_hint = custom if specified else shown_hint(state, strategy, custom)
     if sampling and state.sampling_error:
         hint += f' Исправь ошибку предыдущего генератора: {state.sampling_error}. Проверь точку входа и печать.'
     event = {'pair': pair.id, 'mock': False, 'hint': hint, 'strategy': strategy.key,
              'kind': strategy.kind, 'response_format': 'plain' if strategy.response_format == 'input' else strategy.response_format}
-    plan_first = not sampling and args.plan_first and strategy.kind == 'WA'
+    plan_first = not sampling and not specified and args.plan_first and strategy.kind == 'WA'
     if plan_first:
         hint += (' Перед созданием входа сравни два допустимых малых случая. Для каждого оцени '
                  'результаты эталона и решения. Выбери случай с конкретным расхождением и проверь '
                  'его по ограничениям условия и истории попыток. В поле гипотезы кратко укажи '
                  'условие расхождения и прогноз обоих ответов, затем дай вход в заданном формате.')
-    if args.wa_only and not sampling:
-        hint += ' Нужен малый допустимый вход, на котором обе программы штатно завершаются. Сравни математические ответы.'
+    if args.wa_only and not sampling and not specified:
+        hint += ' Нужен допустимый вход, на котором обе программы штатно завершаются. Сравни математические ответы.'
     if sha256(pair.statement.encode()).hexdigest() == checker.radio.STATEMENT:
         hint += (' Проверь формат до ответа: разные точки на целочисленной решётке. '
                  'Для каждой координаты нужен токен целого числа; десятичные приближения недопустимы. '
@@ -443,9 +450,13 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
         with gate:
             started = time.monotonic()
 
+            focus = 'sampling' if sampling else strategy.focus
+            if specified:
+                focus = 'specified_input'
+
             def generate(budget):
                 return provider.generate(pair, False, args.timeout, budget, hint, event['response_format'],
-                                         focus='sampling' if sampling else strategy.focus, temperature=args.temperature)
+                                         focus=focus, temperature=args.temperature)
             try:
                 data, hypothesis = generate(max_tokens)
             except provider.TruncatedCompletion as error:
@@ -501,7 +512,7 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
             return Outcome('rate_limited', pair.id, strategy,
                            reason=f'пауза {pause} с, одновременных запросов теперь {limit}')
         return Outcome('attempt', pair.id, strategy, verdict, text[-450:], seconds=time.monotonic() - started,
-                       fatal=text if text.startswith(FATAL_HTTP) else '', hint=shown_hint(state, strategy, custom))
+                       fatal=text if text.startswith(FATAL_HTTP) else '', hint=display_hint)
     except runner.Unavailable as error:
         return Outcome('attempt', pair.id, strategy, 'infrastructure', str(error), fatal=str(error))
     except (ValueError, OSError, UnicodeError) as error:      # e.g. generator printed more than 15 MiB
@@ -515,7 +526,7 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
     if verdict == 'running' or result.get('duplicate'):
         verdict = 'duplicate'          # the same bytes were (or are being) checked by another attempt
     outcome = Outcome('attempt', pair.id, strategy, verdict, result.get('reason', ''), hypothesis,
-                      time.monotonic() - started, data, result, hint=shown_hint(state, strategy, custom))
+                      time.monotonic() - started, data, result, hint=display_hint)
     if result.get('infrastructure'):
         outcome.fatal = result.get('reason', 'Среда запуска недоступна')
     if result['verdict'] == 'candidate' and result.get('duplicate'):
@@ -628,7 +639,7 @@ class Hunt:
                                           hypothesis=hypothesis, input=preview, observed=observed))
 
     def recheck_pending(self, states):
-        """Re-run unconfirmed live-Qwen candidates with today's validators and checkers."""
+        """Re-run unconfirmed live-Qwen candidates with the current runner and output checkers."""
         import sqlite3
         database = self.campaign / 'history.sqlite3'
         if not database.is_file():
@@ -720,11 +731,13 @@ class Hunt:
             if state.in_flight or (self.args.attempts and state.attempts + state.in_flight >= self.args.attempts):
                 continue
             last = state.log[-1] if state.log else {}
-            pivot = last.get('verdict') in ('match', 'duplicate') and bool(last.get('observed'))
+            pivot = not state.custom and last.get('verdict') in ('match', 'duplicate') and bool(last.get('observed'))
             if state.custom:
                 custom = state.custom.pop(0)
                 mode = self.args.hint_mode or ('benchmark' if self.args.focus == 'TL' else 'input')
-                strategy = strategies.REVIEW_MODES['input' if self.args.wa_only else mode]
+                strategy = strategies.REVIEW_MODES[mode]
+                if self.args.wa_only and strategy.kind != 'WA':
+                    strategy = strategies.REVIEW
             elif state.review_hints and not pivot:
                 strategy, custom = state.review_hints.pop(0)
                 if self.args.wa_only:

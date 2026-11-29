@@ -154,8 +154,30 @@ def roof(data):
     return correct
 
 
-def intervals(data):
-    count, *values = integers(data)
+def attains_array_maximum(row, maximum):
+    """An interval reaching the upper bound must contain maximum and XOR to it under its mask."""
+    earliest = {0: 0}
+    prefix = 0
+    last_max = -1
+    for right, value in enumerate(row):
+        prefix ^= value & maximum
+        if value == maximum:
+            last_max = right
+        # The left endpoint must include the maximum and leave room for two values.
+        if earliest.get(prefix ^ maximum, len(row)) <= min(last_max, right - 1):
+            return True
+        earliest.setdefault(prefix, right + 1)
+    return False
+
+
+INTERVAL_STATEMENT = '85ade94d5fcb9872c113e582de552ab625be59924e664f7725310556a6c3d54e'
+
+
+def parse_intervals(data):
+    numbers = integers(data)
+    if not numbers:
+        raise InvalidInput('Во входе нет числа наборов.')
+    count, *values = numbers
     if not 1 <= count <= 10**4 or not 2 <= len(values) - count <= 2 * 10**5:
         raise InvalidInput('Число наборов или суммарная длина массивов выходят за ограничения.')
     arrays = []
@@ -174,11 +196,23 @@ def intervals(data):
         pos = end
     if pos != len(values):
         raise InvalidInput('Во входе есть лишние числа.')
-    if sum(len(row)**2 for row in arrays) > 4_000_000:
-        raise ReviewUnavailable
+    return arrays
 
+
+def intervals(data):
+    remaining_work = 4_000_000
     expected = []
-    for row in arrays:
+    for values in parse_intervals(data):
+        # Removing consecutive zeroes preserves XOR and max. Keep one zero so
+        # a neighbouring singleton can still extend to an interval of length two.
+        row = [value for i, value in enumerate(values) if value or i == 0 or values[i - 1]]
+        upper = max(row)
+        if attains_array_maximum(row, upper):
+            expected.append(upper)
+            continue
+        remaining_work -= len(row)**2
+        if remaining_work < 0:
+            raise ReviewUnavailable
         best = 0
         for start, first in enumerate(row):
             maximum = xor = first
@@ -196,7 +230,7 @@ CHECKS = {
     radio_checker.STATEMENT: radio,
     '5ac39081bc12fc3c40a35b4eb548f675302ce313f7e6140e65b707fd9ae8e771': red_black,
     'acd20c3f333873fddae98913149528190e039a9bf8f4ebb2bd016bbeb5965010': roof,
-    '85ade94d5fcb9872c113e582de552ab625be59924e664f7725310556a6c3d54e': intervals,
+    INTERVAL_STATEMENT: intervals,
 }
 
 
@@ -214,15 +248,21 @@ def review(pair, data, result):
 
     def accepts(run):
         try:
-            return correct(run['stdout'].encode())
+            return 'stdout' in run and correct(run['stdout'].encode())
         except (ValueError, OverflowError):
             return False
 
     reference, solution = result.get('reference', {}), result.get('solution', {})
-    if reference.get('status') != 'ok' or solution.get('status') != 'ok':
+    if reference.get('status') != 'ok':
         return None
     try:
         if not accepts(reference):
+            return None
+        status = solution.get('status')
+        if status in EXECUTION_FAILURES:
+            return Review(True, f'{EXECUTION_FAILURES[status]}: решение получило {status}.',
+                          'Эталонный ответ подтверждён чекером задачи.')
+        if status != 'ok':
             return None
         if accepts(solution):
             return Review(False, 'Ответ решения допустим по условию.')
@@ -230,3 +270,19 @@ def review(pair, data, result):
         return None
     return Review(True, 'Ответ решения не прошёл независимую проверку по условию.',
                   'Формат и ограничения входа проверены по условию.')
+
+
+EXECUTION_FAILURES = {'cpu_timeout': 'TL', 'memory_limit': 'ML', 'runtime_error': 'RE'}
+
+
+def review_candidate(pair, data, result):
+    """Review a wrong answer or a recorded execution failure."""
+    decision = review(pair, data, result)
+    if decision is not None:
+        return decision
+    status = result.get('solution', {}).get('status')
+    if (status in EXECUTION_FAILURES and result.get('input_status') == 'validated'
+            and result.get('reference', {}).get('status') == 'ok'):
+        return Review(True, f'{EXECUTION_FAILURES[status]}: эталон завершился, решение получило {status}.',
+                      'Вход прошёл валидатор условия.')
+    return None

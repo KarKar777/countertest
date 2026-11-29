@@ -7,7 +7,7 @@ import sqlite3
 import tempfile
 from zipfile import BadZipFile
 
-from .auto_review import review
+from .auto_review import review_candidate
 from .bundle import write_bundle
 from .collect import collect
 from .examples import DATA, PROJECT
@@ -36,7 +36,7 @@ def pack(archive, state, output=None):
         reviews.update((item['id'], item) for item in load_reviews(review_file))
 
     rejections = {}
-    manifest = collect(archive, history, reviews, review_candidate=review, rejections=rejections)
+    manifest = collect(archive, history, reviews, review_candidate=review_candidate, rejections=rejections)
     for identifier, (pair, reason) in rejections.items():
         reject(state, identifier, reason)
         print(f'{pair}: исключён из архива. {reason}')

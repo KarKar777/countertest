@@ -208,6 +208,15 @@ def parse_completion(raw, response_format='input'):
     candidate = read_json(body, 'кандидат')
     if not isinstance(candidate, dict):
         raise error('кандидат', 'ожидался объект JSON')
+    if response_format == 'specified_generator':
+        source = candidate.get('generator')
+        hypothesis = candidate.get('hypothesis')
+        if not isinstance(source, str) or not source.strip() or not isinstance(hypothesis, str) or not hypothesis.strip():
+            raise error('генератор', 'ожидались непустые строки generator и hypothesis')
+        try:
+            return source.encode(), hypothesis.strip()
+        except UnicodeError:
+            raise error('генератор', 'исходник не кодируется в UTF-8') from None
     if response_format == 'random_generator':
         source = candidate.get('generator')
         if not isinstance(source, str) or not source.strip():
@@ -400,7 +409,18 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format, focus='ans
             'Сформируй один корректный вход по формату и ограничениям задачи. '
             'Проверь математическую гипотезу о различии двух алгоритмов на этом входе. '
         )
-    if focus == 'sampling':
+    if focus == 'specified_input':
+        prompt = json.dumps({'statement': pair.statement, 'requested_property': hint}, ensure_ascii=False)
+        instructions = (
+            'Реализуй в компактном Python-коде ровно указанное свойство входа. '
+            'Повторы задавай циклом или умножением списка. В stdout печатай только вход. '
+            'Соблюдай условие. Собирай последовательности в списки, печатай их фактическую '
+            'длину через len, а затем сами значения. Проверь крайние элементы и длины. '
+            'Верни JSON с полями generator (готовая программа Python, которая печатает вход) '
+            'и hypothesis (кратко опиши, какое свойство выполнено).'
+        )
+        response_format = 'specified_generator'
+    elif focus == 'sampling':
         response_format = 'random_generator'
         prompt = json.dumps({'statement': pair.statement, 'hint': hint}, ensure_ascii=False)
         instructions = ('По условию напиши генератор случайных малых допустимых примеров. '

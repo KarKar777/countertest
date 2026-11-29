@@ -1,4 +1,4 @@
-"""«Радио Байтик»: валидатор входа и чекер с несколькими правильными ответами.
+"""«Радио Байтик»: чекер с несколькими правильными ответами.
 
 Ответ: мощность R и раскраска вышек в частоты 1/2. Правильных раскрасок обычно
 много, а R можно печатать с любой точностью, поэтому сравнивать токены нельзя.
@@ -11,8 +11,6 @@
 from math import isfinite, sqrt
 import re
 
-from .validators_b import integers, lines_of
-
 
 STATEMENT = '8b0c8ca6e10ded6961cfd2687ba9208fd0377e9c89f75c10bdad0027c71247d4'
 POWER_TOLERANCE = 1e-6
@@ -23,6 +21,31 @@ MARGIN = 1e-9
 # Превышение мощности на e даёт нарушение раскраски до 2e, поэтому запас вдвое больше.
 COLORING_MARGIN = 2.5e-9
 REAL = re.compile(rb'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?')
+INTEGER = re.compile(rb"[+-]?[0-9]+")
+
+
+def integers(line, count, lower, upper):
+    tokens = line.split()
+    if len(tokens) != count:
+        raise ValueError(f"Ожидалось целых чисел в строке: {count}")
+    values = []
+    max_digits = len(str(max(abs(lower), abs(upper))))
+    for token in tokens:
+        if not INTEGER.fullmatch(token):
+            raise ValueError("Ожидалось целое число в десятичной записи")
+        digits = token.lstrip(b"+-").lstrip(b"0") or b"0"
+        if len(digits) > max_digits:
+            raise ValueError(f"Целое число вне диапазона [{lower}, {upper}]")
+        value = int(digits) * (-1 if token.startswith(b"-") else 1)
+        if not lower <= value <= upper:
+            raise ValueError(f"Целое число вне диапазона [{lower}, {upper}]")
+        values.append(value)
+    return values
+
+
+def lines_of(data):
+    # Разрешаем завершающие переводы строк и пробелы, но сохраняем границы строк.
+    return data.rstrip(b" \r\n\t").splitlines()
 
 
 def parse_input(data):
@@ -36,14 +59,6 @@ def parse_input(data):
     if len(set(points)) != n:
         raise ValueError('Координаты вышек должны быть различны')
     return points
-
-
-def validate(data):
-    try:
-        parse_input(data)
-    except ValueError as error:
-        return str(error)
-    return None
 
 
 def optimal_power(points):

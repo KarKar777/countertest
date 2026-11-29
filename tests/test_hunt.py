@@ -146,6 +146,19 @@ class HuntTest(unittest.TestCase):
         rows = (self.root / 'campaign/hunt/attempts.jsonl').read_text().splitlines()
         self.assertEqual({json.loads(row)['kind'] for row in rows}, {'WA', 'TL', 'RE', 'ML'})
 
+    def test_wa_only_respects_explicit_generator(self):
+        formats = []
+
+        def generate(pair, mock, timeout, budget, hint, fmt, **options):
+            formats.append((fmt, options['focus']))
+            self.assertEqual(hint, 'long input')
+            return b'print(3)', 'synthetic generated input'
+
+        self.run_hunt('2-1', '--attempts', '1')
+        self.run_hunt('2-1', '--wa-only', '--hint-mode', 'generator', '--hint', 'long input',
+                      '--attempts', '1', generate=generate)
+        self.assertEqual(formats, [('generator', 'specified_input')])
+
     def test_reviewer_can_request_a_generator_or_benchmark(self):
         for mode, focus in [('generator', 'answer'), ('benchmark', 'timing')]:
             with self.subTest(mode=mode):
@@ -324,20 +337,6 @@ class HuntTest(unittest.TestCase):
         self.run_hunt('2-1', '--attempts', '1', generate=capture)
         self.assertIn('Фактические ответы:', hints[0])
         self.assertIn('reference=', hints[0])
-
-    def test_restored_invalid_input_keeps_hypothesis_and_reason(self):
-        pair = Archive(self.archive).pair('2-1')
-        hints = []
-        def generate(pair, mock, timeout, max_tokens, hint, response_format, **options):
-            hints.append(hint)
-            data = b'print("bad")' if response_format == 'generator' else b'bad'
-            return data, 'synthetic hypothesis'
-        digest = hunt.sha256(pair.statement.encode()).hexdigest()
-        with patch.dict(hunt.checker.VALIDATORS, {digest: lambda data: 'expected integer'}):
-            for _ in range(2):
-                self.run_hunt('2-1', '--attempts', '1', generate=generate)
-        for fragment in ('invalid_input', 'bad', 'synthetic hypothesis', 'expected integer'):
-            self.assertIn(fragment, hints[1])
 
     def test_fatal_auth_error_stops(self):
         def denied(*a, **k):

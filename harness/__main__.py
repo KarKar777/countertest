@@ -9,7 +9,7 @@ import sys
 from time import sleep
 from zipfile import BadZipFile
 
-from . import checker, history, provider, runner
+from . import auto_review, checker, history, provider, runner
 from .source import Archive
 
 
@@ -43,6 +43,9 @@ def check(pair, data, state, semantics, hypothesis, sandbox=None, event=None):
                 'cpu_seconds': pair.cpu_seconds, 'memory_mib': pair.memory_mib,
                 'output_limit': runner.OUTPUT_LIMIT,
                 'reference_language': pair.reference_language, 'language': pair.language}
+    interval_task = sha256(pair.statement.encode()).hexdigest() == auto_review.INTERVAL_STATEMENT
+    if interval_task:
+        settings['input_validator'] = 'intervals-1'
     identifier = history.check_id(pair, data, settings)
     owner, existing = history.reserve(state, identifier, pair.id, data)
     if existing is not None:
@@ -58,16 +61,14 @@ def check(pair, data, state, semantics, hypothesis, sandbox=None, event=None):
         history.save(state, identifier, owner, result, event)
         return {**result, **history.statistics(state)}
 
-    validator = checker.VALIDATORS.get(sha256(pair.statement.encode()).hexdigest())
-    if validator:
-        verdict = validator(data)
-        if isinstance(verdict, checker.ReviewRequired):
-            result['input_status_detail'] = str(verdict)
-        elif verdict is not None:
-            result['input_status'] = 'rejected'
-            return done('invalid_input', verdict)
-        else:
-            result['input_status'] = 'validated'
+    if interval_task:
+        try:
+            auto_review.parse_intervals(data)
+        except auto_review.InvalidInput as error:
+            return done('invalid_input', str(error))
+        except auto_review.ReviewUnavailable:
+            return done('inconclusive', 'Не удалось проверить числовой формат входа.')
+        result['input_status'] = 'validated'
     try:
         sandbox = sandbox or runner.Sandbox()
         reference = sandbox.run(pair.reference, pair.reference_language, data,

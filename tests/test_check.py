@@ -1,11 +1,10 @@
-from hashlib import sha256
 from pathlib import Path
+from hashlib import sha256
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from harness.__main__ import check
-from harness import checker
 from harness.checker import fur_manager, tournament
 from harness.runner import Run
 from harness.source import Pair
@@ -15,6 +14,14 @@ PAIR = Pair('1-1', 'Synthetic test', b'reference', 'py', b'solution', 'py', 2, 2
 
 
 class CheckTests(unittest.TestCase):
+    def test_interval_input_with_generator_diagnostics_is_rejected_before_execution(self):
+        digest = sha256(PAIR.statement.encode()).hexdigest()
+        with tempfile.TemporaryDirectory() as directory, patch(
+                'harness.auto_review.INTERVAL_STATEMENT', digest), patch('harness.runner.Sandbox') as sandbox:
+            result = check(PAIR, b'1\n2\n1 2\nGenerated one case\n', Path(directory), True, '')
+            self.assertEqual(result['verdict'], 'invalid_input')
+            sandbox.assert_not_called()
+
     def test_failed_solution_keeps_candidate_and_deduplicates(self):
         with tempfile.TemporaryDirectory() as directory, patch('harness.runner.Sandbox') as sandbox:
             run = sandbox.return_value.run
@@ -46,29 +53,6 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(fur_manager(manager_input, b'2\nAlt\nc\n'), [2])
         self.assertIsNone(fur_manager(manager_input, b'1\nup\n'))
 
-
-    def test_validator_rejects_before_runner_even_with_token_checker(self):
-        statement_hash = sha256(PAIR.statement.encode()).hexdigest()
-        validator = {statement_hash: lambda data: 'Некорректное значение'}
-        with (tempfile.TemporaryDirectory() as directory,
-              patch.dict(checker.VALIDATORS, validator),
-              patch('harness.runner.Sandbox') as sandbox):
-            result = check(PAIR, b'bad\n', Path(directory), False, '')
-            self.assertEqual(result['verdict'], 'invalid_input')
-            self.assertEqual(result['input_status'], 'rejected')
-            sandbox.assert_not_called()
-
-    def test_uncertain_validator_keeps_input_for_review(self):
-        statement_hash = sha256(PAIR.statement.encode()).hexdigest()
-        validator = {statement_hash: lambda data: checker.ReviewRequired('Нужна ручная проверка')}
-        with (tempfile.TemporaryDirectory() as directory,
-              patch.dict(checker.VALIDATORS, validator),
-              patch('harness.runner.Sandbox') as sandbox):
-            sandbox.return_value.run.side_effect = [Run('ok', 1, b'4', b''), Run('ok', 1, b'3', b'')]
-            result = check(PAIR, b'2\n', Path(directory), True, '')
-            self.assertEqual(result['verdict'], 'candidate')
-            self.assertEqual(result['input_status'], 'review_required')
-            self.assertEqual(result['input_status_detail'], 'Нужна ручная проверка')
 
 if __name__ == '__main__':
     unittest.main()

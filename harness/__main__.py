@@ -96,20 +96,10 @@ def check(pair, data, state, semantics, hypothesis, sandbox=None):
     return done(verdict, reason)
 
 
-def olymp_prelude():
-    """Make the vendored Olymp-test helpers importable (olymp / generator) and global in a generator."""
-    library = (Path(__file__).with_name('olymp_gen.py')).read_text(encoding='utf-8')
-    return ('import sys as _s, types as _t\n'
-            f'_olymp = _t.ModuleType("olymp"); exec({library!r}, _olymp.__dict__)\n'
-            '_s.modules["olymp"] = _s.modules["generator"] = _olymp\n'
-            'from olymp import *\n').encode()
-
-
 def run_generator(source):
     # Qwen sometimes puts a complete one-integer input in the generator field.
     if re.fullmatch(rb'[+-]?[0-9]+(?:\r?\n)?', source):
         return source if source.endswith(b'\n') else source + b'\n'
-    source = olymp_prelude() + source
     try:
         result = runner.Sandbox().run(source, 'py', b'', 5, 256, output_limit=INPUT_LIMIT + 1)
     except OSError:

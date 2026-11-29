@@ -143,7 +143,7 @@ class HuntTest(unittest.TestCase):
 
         with patch('harness.hunt.RATE_LIMIT_PAUSE', (0,)):
             code, text = self.run_hunt('1-1', '--workers', '1', generate=flaky)
-        self.assertIn('лимит запросов Qwen (429)', text)
+        self.assertIn('сервер Qwen перегружен (429/5xx)', text)
         self.assertIn('плохой ответ Qwen', text)
         self.assertIn('✔ ПОДТВЕРЖДЁН', text)
         # The failed attempt is described to Qwen in the next prompt.

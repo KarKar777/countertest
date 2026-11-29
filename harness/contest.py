@@ -18,6 +18,8 @@ from .submit import Submitter
 
 
 REQUEST_INTERVAL_SECONDS = 0.2
+# HTTP 429: wait and retry the same request instead of ending the whole pass.
+RATE_LIMIT_PAUSES = (15, 30, 60, 120, 300)
 
 
 def reserve_slot(db):
@@ -71,6 +73,8 @@ def run_pair(pair, state, attempt):
         print(f'{pair.id}: {error}', file=sys.stderr)
         if isinstance(error, provider.CompletionFormatError):
             return 'format_error'
+        if str(error).startswith('HTTP 429'):
+            return 'rate_limited'
         return 'error'
 
 
@@ -150,6 +154,14 @@ def main():
                         time.sleep(delay)
                     print(f'Запрос Qwen для {pair.id}, попытка {attempt + 1}', flush=True)
                     verdict = run_pair(pair, state, attempt)
+                    for pause in RATE_LIMIT_PAUSES:
+                        if verdict != 'rate_limited':
+                            break
+                        print(f'Лимит запросов Qwen, повтор через {pause} с.', flush=True)
+                        time.sleep(pause)
+                        verdict = run_pair(pair, state, attempt)
+                    if verdict == 'rate_limited':
+                        verdict = 'error'
                     if verdict == 'error':
                         send(wait=True)
                         return 1

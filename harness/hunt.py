@@ -311,7 +311,9 @@ def record_review(campaign, pair, result, data, reason):
     manifest['checks'].append({'pair': pair.id, 'id': result['id'], 'sha256': sha256(data).hexdigest(),
                                'origin': 'organizer-qwen', 'confirmed': True,
                                'validity': reason, 'failure': result.get('reason', '')})
-    path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+    temporary.replace(path)
 
 
 class Hunt:
@@ -371,7 +373,7 @@ class Hunt:
             return None
         cap = max(1, math.ceil(self.args.workers / len(active)))
         # Fewest attempts first keeps the search breadth-first across pairs.
-        for state in sorted(active, key=lambda s: (s.attempts + s.in_flight, s.pair.id)):
+        for state in sorted(active, key=lambda s: (s.attempts + s.in_flight, int(s.pair.id.split('-')[1]), int(s.pair.id.split('-')[0]))):
             # The review runs alongside the first attempts instead of blocking the pair.
             if not self.args.no_review and state.findings is None and not state.reviewing:
                 state.reviewing = True

@@ -121,6 +121,11 @@ class LinuxSandbox:
 
     def _run(self, directory, command, data, cpu_seconds, memory_mib,
              compile_source=False, output_limit=OUTPUT_LIMIT):
+        # Sandbox processes have their own process groups. Only launch a run if its
+        # full wall-time allowance fits before the closed-stage supervisor stops search.
+        deadline = float(os.environ.get('HARNESS_SEARCH_DEADLINE', 'inf'))
+        if monotonic() + cpu_seconds + 3 >= deadline:
+            return Run('wall_timeout', 0, b'', b'Insufficient search time remaining')
         def limits():
             ceiling = math.ceil(cpu_seconds)
             resource.setrlimit(resource.RLIMIT_CPU, (ceiling, ceiling + 1))
@@ -310,6 +315,11 @@ class MacSandbox:
 
     def _run(self, directory, command, data, cpu_seconds, memory_mib,
              compile_source=False, output_limit=OUTPUT_LIMIT):
+        # Sandbox processes have their own process groups. Only launch a run if its
+        # full wall-time allowance fits before the closed-stage supervisor stops search.
+        deadline = float(os.environ.get('HARNESS_SEARCH_DEADLINE', 'inf'))
+        if monotonic() + cpu_seconds + 3 >= deadline:
+            return Run('wall_timeout', 0, b'', b'Insufficient search time remaining')
         work = Path(directory).resolve()
         memory = memory_mib * 1024**2
 

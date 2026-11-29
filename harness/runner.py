@@ -80,6 +80,33 @@ def program_filter(compile_source):
         seccomp.seccomp_release(context)
 
 
+BINARY_CACHE = Path(tempfile.gettempdir()) / 'harness-binaries'
+
+
+def _binary_key(source, tag):
+    import hashlib
+    return hashlib.sha256(tag.encode() + b'\0' + '|'.join(CXX_STANDARDS).encode() + b'\0' + source).hexdigest()
+
+
+def cached_binary(source, tag, target):
+    """Copy a previously compiled binary for exactly this source and compiler; Run or None."""
+    cached = BINARY_CACHE / _binary_key(source, tag)
+    if not cached.is_file():
+        return None
+    shutil.copy2(cached, target)
+    return Run('ok', 0, b'', b'')
+
+
+def store_binary(source, tag, built):
+    try:
+        BINARY_CACHE.mkdir(parents=True, exist_ok=True)
+        staged = BINARY_CACHE / f'.{os.getpid()}-{_binary_key(source, tag)}'
+        shutil.copy2(built, staged)
+        staged.replace(BINARY_CACHE / _binary_key(source, tag))
+    except OSError:
+        pass                     # the cache is an optimisation only
+
+
 class LinuxSandbox:
     version = LINUX_VERSION
 
@@ -107,11 +134,13 @@ class LinuxSandbox:
             else:
                 if not Path('/usr/bin/g++').is_file():
                     raise Unavailable('Для C++ требуется /usr/bin/g++')
-                for standard in CXX_STANDARDS:
+                compiled = cached_binary(source, 'linux-g++', path / 'main')
+                for standard in ([] if compiled else CXX_STANDARDS):
                     compiled = self._run(directory, ['/usr/bin/g++', f'-std={standard}', '-O2', '-pipe',
                                                       '/work/main.cpp', '-o', '/work/main'],
                                          b'', 20, 1024, compile_source=True)
                     if compiled.status == 'ok':
+                        store_binary(source, 'linux-g++', path / 'main')
                         break
                 if compiled.status != 'ok':
                     return Run('compile_error', compiled.elapsed_ms, compiled.stdout, compiled.stderr)
@@ -279,11 +308,14 @@ class MacSandbox:
             else:
                 compiler, family = self.compiler()
                 extra = ['-isystem', str(self.compat), '-Wno-everything'] if family == 'clang' else []
-                for standard in CXX_STANDARDS:
+                tag = f'mac-{compiler}'
+                compiled = cached_binary(source, tag, path / 'main')
+                for standard in ([] if compiled else CXX_STANDARDS):
                     compiled = self._run(str(path), [str(compiler), f'-std={standard}', '-O2', '-pipe',
                                                      *extra, str(path / 'main.cpp'), '-o', str(path / 'main')],
                                          b'', 20, 1024, compile_source=True)
                     if compiled.status == 'ok':
+                        store_binary(source, tag, path / 'main')
                         break
                 if compiled.status != 'ok':
                     return Run('compile_error', compiled.elapsed_ms, compiled.stdout, compiled.stderr)

@@ -37,7 +37,8 @@ from .submit import Submitter
 
 
 FATAL_HTTP = ('HTTP 401', 'HTTP 403')
-RATE_LIMIT_PAUSE = (10, 20, 40, 60, 120)
+# The server limits concurrent generations per key: waiting a little is enough.
+RATE_LIMIT_PAUSE = (10, 15, 20, 30)
 STATUS_EVERY = 60
 HACKED_REFRESH = 300
 SMALL_INPUT = 300
@@ -208,27 +209,20 @@ def confirm(pair, data, result, generator_source, args):
 # ---------------------------------------------------------------- one attempt
 
 def build_hint(state, strategy, custom):
-    parts = [custom or strategy.prompt,
-             'Не используй примеры из условия: на них решение уже проверено. '
-             'Пиши кратко: каждая гипотеза и план — одно-два предложения, иначе ответ обрежется.']
-    tried = list(dict.fromkeys(e['input'] for e in state.log if e.get('input')))[-8:]
-    if tried:
-        parts.append('Эти входы уже проверены и не ломают решение, не повторяй их: ' + json.dumps(tried, ensure_ascii=False))
+    """Compact prompt: strategy, one fixed rule line, at most 5 tried inputs and 3 past ideas."""
+    parts = [custom or strategy.prompt, 'Не повторяй примеры условия. Пиши кратко.']
     if strategy.key == 'review' and state.findings:
-        finding = state.findings[(state.attempts) % len(state.findings)]
+        finding = state.findings[state.attempts % len(state.findings)]
         lines = state.pair.candidate.decode('utf-8', errors='replace').splitlines()
         number = finding.get('line', 0)
         code = lines[number - 1].strip() if 0 < number <= len(lines) else ''
-        parts.append(f'Находка ревьюера: строка {number} `{code[:160]}` — {finding.get("explanation", "")[:400]}')
-    if state.log:
-        digest = []
-        for entry in state.log[-4:]:
-            item = f'[{entry["label"]}] → {entry["verdict"]}: {entry["hypothesis"][:160]}'
-            if entry.get('input'):
-                item += f' Вход: {entry["input"]!r}'
-            digest.append(item)
-        parts.append('Предыдущие попытки по этой паре не нашли расхождения, предложи другое свойство входа: '
-                     + ' | '.join(digest))
+        parts.append(f'Находка: строка {number} `{code[:120]}` — {finding.get("explanation", "")[:200]}')
+    tried = list(dict.fromkeys(e['input'] for e in state.log if e.get('input')))[-5:]
+    if tried:
+        parts.append('Не ломают решение: ' + json.dumps(tried, ensure_ascii=False))
+    ideas = [f'{e["label"]}: {" ".join(e["hypothesis"].split())[:80]}' for e in state.log[-3:] if e.get('hypothesis')]
+    if ideas:
+        parts.append('Не сработало: ' + ' | '.join(ideas))
     return ' '.join(parts)
 
 
@@ -243,6 +237,26 @@ def shown_hint(state, strategy, custom):
     return text
 
 
+def stress_run(pair, source, repeat, campaign, hypothesis):
+    """Run one Qwen generator with `repeat` seeds; stop at the first discrepancy."""
+    last, variants = None, 0
+    for seed in range(repeat):
+        try:
+            data = run_generator(strategies.seeded(source, seed).encode())
+        except provider.ProviderError:
+            if last is None and seed == repeat - 1:
+                raise
+            continue
+        variants += 1
+        result = check(pair, data, campaign, True, f'{hypothesis} [seed {seed}]')
+        last = (data, result)
+        if result['verdict'] == 'candidate' or result.get('infrastructure'):
+            break
+    if last is None:
+        raise provider.ProviderError('Генератор не напечатал ни одного теста')
+    return last[0], last[1], variants
+
+
 def attempt_job(state, strategy, custom, args, gate, campaign):
     pair = state.pair
     hint = build_hint(state, strategy, custom)
@@ -251,7 +265,7 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
     started = time.monotonic()
     generator_source = ''
     try:
-        max_tokens = 6144 if strategy.response_format == 'generator' else 4096
+        max_tokens = 3072 if strategy.response_format == 'generator' else 2048   # short answers finish fast
         with gate:
             started = time.monotonic()
             data, hypothesis = provider.generate(pair, False, args.timeout, max_tokens, hint,
@@ -261,8 +275,14 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
         if strategy.response_format == 'generator':
             generator_source = data.decode('utf-8', errors='replace')
             event['generator'] = generator_source
-            data = run_generator(data)
-        result = check(pair, data, campaign, True, hypothesis)
+        if strategy.repeat > 1:
+            data, result, variants = stress_run(pair, generator_source, strategy.repeat, campaign, hypothesis)
+            event['variants'] = variants
+            result = {**result, '_variants': variants}
+        else:
+            if strategy.response_format == 'generator':
+                data = run_generator(data)
+            result = check(pair, data, campaign, True, hypothesis)
     except provider.ProviderError as error:
         text = str(error)
         history.provider_event(campaign, {**event, 'verdict': 'provider_error', 'reason': text})
@@ -609,6 +629,8 @@ class Hunt:
         timing = ''
         if result.get('solution'):
             timing = f' · решение {result["solution"].get("status")} {result["solution"].get("elapsed_ms")} мс'
+        if result.get('_variants'):
+            timing += f' · стресс: {result["_variants"]} тестов'
         detail = outcome.reason if outcome.verdict != 'match' else ''
         self.console.line(f'{state.pair.id:<5} #{state.attempts:<2} {outcome.strategy.label:<28} {verdict}{timing}'
                           f' · {outcome.seconds:.0f} с' + (f' — {detail[:140]}' if detail else ''))
@@ -631,6 +653,8 @@ class Hunt:
                'kind': outcome.strategy.kind, 'format': outcome.strategy.response_format,
                'verdict': outcome.verdict, 'seconds': round(outcome.seconds, 1),
                'confirmation': outcome.confirmation[0] if outcome.confirmation else None,
+               'variants': (outcome.result or {}).get('_variants'),
+               'hint_chars': len(outcome.hint),
                'solution_status': (outcome.result or {}).get('solution', {}).get('status')}
         with self.log_path.open('a', encoding='utf-8') as log:
             log.write(json.dumps(row, ensure_ascii=False) + '\n')
@@ -660,8 +684,8 @@ def parser():
     root = argparse.ArgumentParser(prog='./run.sh qwen', description=__doc__,
                                    formatter_class=argparse.RawDescriptionHelpFormatter)
     root.add_argument('pairs', nargs='*', help='ID пар (по умолчанию все); all — тоже все')
-    root.add_argument('--workers', type=int, default=int(os.environ.get('HUNT_WORKERS', 6)),
-                      help='параллельных запросов к Qwen (по умолчанию 6)')
+    root.add_argument('--workers', type=int, default=int(os.environ.get('HUNT_WORKERS', 2)),
+                      help='параллельных запросов к Qwen (по умолчанию 2: сервер держит ~1 генерацию на ключ)')
     root.add_argument('--attempts', type=int, default=12,
                       help='попыток генерации на пару (по умолчанию 12; 0 — без лимита, пока не найдём)')
     root.add_argument('--minutes', type=float, default=0, help='общий лимит времени, 0 — без лимита')

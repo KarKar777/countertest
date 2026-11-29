@@ -6,6 +6,10 @@
 set -eu
 cd "$(dirname "$0")"
 case "${1:-}" in
+    task)
+        shift
+        exec python3 -m harness.task "$@"
+        ;;
     qwen)
         shift
         exec python3 -m harness.hunt "$@"

@@ -7,7 +7,8 @@ import sqlite3
 import sys
 
 from . import provider
-from .__main__ import check
+from .runner import Unavailable
+from .__main__ import check, run_generator
 from .hints import choose_hint, pair_context
 from .history import check_id, connect, provider_event, rejected_checks
 from .source import Archive
@@ -30,7 +31,7 @@ def saved_candidate(pair, state):
     return False
 
 
-def run_pair(pair, state, custom_hint):
+def run_pair(pair, state, custom_hint, *, generator=False):
     strategy, previous_inputs = choose_hint(pair, state, custom_hint)
     hint = (strategy + ' Составь небольшой допустимый тест для проверки этой гипотезы. '
             'В hypothesis укажи ожидаемый ответ по условию и объясни, где может отличаться ответ решения.')
@@ -40,10 +41,25 @@ def run_pair(pair, state, custom_hint):
     event = {'pair': pair.id, 'pair_context': pair_context(pair), 'hint': strategy, 'mock': False}
     print(f'{pair.id} — {strategy}', flush=True)
     try:
-        data, hypothesis = provider.generate(pair, False, 90, 2048, hint)
+        if generator:
+            try:
+                suggestion = provider.suggest_hint(pair, hint)
+            except provider.CompletionFormatError:
+                suggestion = None
+                print(f'{pair.id}: формат подсказки Qwen не распознан, используем общий ориентир.', flush=True)
+            event['self_hint'] = suggestion
+            if suggestion:
+                print(f'{pair.id} — идея Qwen: {suggestion}', flush=True)
+                hint += ' Твоя идея для этой попытки: ' + suggestion
+            hint += ' Проверь математическое расхождение на допустимом входе с нормальным завершением обеих программ.'
+            source, hypothesis = provider.generate(pair, False, 120, 8192, hint, 'generator')
+            event.update(generator=source.decode(), response_format='generator', hypothesis=hypothesis)
+            data = run_generator(source)
+        else:
+            data, hypothesis = provider.generate(pair, False, 90, 2048, hint)
         result = check(pair, data, state, True, hypothesis)
         provider_event(state, {**event, 'id': result['id'], 'verdict': result['verdict'],
-                               'hypothesis': hypothesis, 'response_format': 'input',
+                               'hypothesis': hypothesis, 'response_format': event.get('response_format', 'input'),
                                'duplicate': result.get('duplicate', False)})
         print(pair.id, result['verdict'], result.get('reason', ''))
         if result.get('candidate'):
@@ -51,6 +67,10 @@ def run_pair(pair, state, custom_hint):
         if result.get('infrastructure'):
             return 'error'
         return result['verdict']
+    except Unavailable as error:
+        provider_event(state, {**event, "verdict": "inconclusive", "infrastructure": True, "reason": str(error)})
+        print(error, file=sys.stderr)
+        return "error"
     except provider.ProviderError as error:
         provider_event(state, {**event, 'verdict': 'provider_error', 'reason': str(error)})
         print(f'{pair.id}: {error}', file=sys.stderr)

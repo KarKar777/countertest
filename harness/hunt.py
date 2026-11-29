@@ -371,7 +371,44 @@ class Hunt:
             if key in confirmed:
                 state.done, state.note = 'found', 'подтверждённый контртест уже есть в истории'
         self.refresh_hacked(states, force=True)
+        self.recheck_pending(states)
         return states
+
+    def recheck_pending(self, states):
+        """Re-run unconfirmed live-Qwen candidates with today's validators and checkers."""
+        import sqlite3
+        database = self.campaign / 'history.sqlite3'
+        if not database.is_file():
+            return
+        with history.connect(self.campaign) as db:
+            rejected = history.rejected_checks(self.campaign, db)
+            rows = db.execute("""
+                SELECT DISTINCT c.id, c.pair, c.input, json_extract(e.result, '$.hypothesis')
+                FROM provider_events e JOIN checks c ON c.id = json_extract(e.result, '$.id') AND c.pair = e.pair
+                WHERE json_extract(e.result, '$.verdict') = 'candidate' AND json_extract(e.result, '$.mock') = 0
+            """).fetchall()
+        for identifier, pair_id, data, hypothesis in rows:
+            state = states.get(pair_id)
+            if not state or state.done or identifier in rejected:
+                continue
+            result = check(state.pair, data, self.campaign, True, hypothesis or 'перепроверка')
+            if result['id'] == identifier:
+                continue                                   # nothing changed since that check
+            history.provider_event(self.campaign, {'pair': pair_id, 'id': result['id'], 'verdict': result['verdict'],
+                                                   'hypothesis': hypothesis, 'mock': False, 'recheck_of': identifier})
+            if result['verdict'] != 'candidate':
+                history.reject(self.campaign, identifier, f'перепроверка: {result["verdict"]} — {result.get("reason", "")}')
+                continue
+            with self.gate:
+                status, reason, source = confirm(state.pair, data, result, '', self.args)
+            self.console.line(f'{pair_id:<5} перепроверка кандидата: {status} — {reason}')
+            if status == 'confirmed':
+                if source != 'auto_review':
+                    record_review(self.campaign, state.pair, result, data, reason)
+                state.done, state.note = 'found', f'перепроверка: {reason}'
+                self.submit_pending = True
+            elif status == 'rejected':
+                history.reject(self.campaign, result['id'], reason)
 
     def refresh_hacked(self, states, force=False):
         if self.args.no_skip_hacked or (not force and time.monotonic() - self.hacked_checked < HACKED_REFRESH):

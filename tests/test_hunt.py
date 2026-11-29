@@ -109,6 +109,23 @@ class HuntTest(unittest.TestCase):
         self.assertIn('ОСТАНОВКА: HTTP 401', text)
 
 
+class GateTest(unittest.TestCase):
+    def test_burst_of_429_counts_once_and_limit_recovers(self):
+        gate = hunt.Gate(6)
+        with patch('harness.hunt.RATE_LIMIT_PAUSE', (0, 0)):
+            for _ in range(4):
+                gate.active = 4
+                gate.hit()
+        self.assertEqual((gate.streak, gate.limit), (1, 3))
+        gate.active = 0
+        for _ in range(hunt.Gate.GROW_AFTER * 3):
+            gate.ok()
+        self.assertEqual(gate.limit, 6)
+        with gate:
+            self.assertEqual(gate.active, 1)
+        self.assertEqual(gate.active, 0)
+
+
 class StrategyTest(unittest.TestCase):
     def test_choice_covers_all_kinds_and_honours_focus(self):
         with tempfile.TemporaryDirectory() as tmp:

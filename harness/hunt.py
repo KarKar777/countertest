@@ -91,32 +91,61 @@ class Console:
         return time.monotonic() - self.started
 
 
-class Cooldown:
-    """Shared pause after HTTP 429 so all workers back off together."""
+class Gate:
+    """Adaptive limit of concurrent Qwen requests (AIMD) plus a shared pause after HTTP 429.
 
-    def __init__(self):
-        self.lock = threading.Lock()
+    The server's concurrency limit is unknown: every 429 lowers the limit to what was running
+    minus one and pauses everyone; every few successes raise it by one up to --workers.
+    Simultaneous 429s from one burst count once, so the pause does not escalate needlessly.
+    """
+    GROW_AFTER = 4
+
+    def __init__(self, maximum):
+        self.maximum = maximum
+        self.limit = maximum
+        self.active = 0
+        self.successes = 0
         self.until = 0.0
         self.streak = 0
+        self.last_hit = -math.inf
+        self.condition = threading.Condition()
 
-    def wait(self):
-        while True:
-            with self.lock:
+    def __enter__(self):
+        with self.condition:
+            while True:
                 delay = self.until - time.monotonic()
-            if delay <= 0:
-                return
-            time.sleep(min(delay, 1.0))
+                if delay <= 0 and self.active < self.limit:
+                    self.active += 1
+                    return self
+                self.condition.wait(timeout=max(0.05, min(delay, 1.0)) if delay > 0 else 1.0)
 
-    def hit(self):
-        with self.lock:
-            pause = RATE_LIMIT_PAUSE[min(self.streak, len(RATE_LIMIT_PAUSE) - 1)]
-            self.streak += 1
-            self.until = max(self.until, time.monotonic() + pause)
-            return pause
+    def __exit__(self, *exc):
+        with self.condition:
+            self.active -= 1
+            self.condition.notify_all()
+        return False
 
     def ok(self):
-        with self.lock:
+        with self.condition:
             self.streak = 0
+            self.successes += 1
+            if self.successes >= self.GROW_AFTER and self.limit < self.maximum:
+                self.limit += 1
+                self.successes = 0
+            self.condition.notify_all()
+
+    def hit(self):
+        """Register a 429; returns (pause seconds, new limit)."""
+        with self.condition:
+            now = time.monotonic()
+            self.successes = 0
+            if now - self.last_hit > 5:          # a new burst, not a sibling of the last one
+                self.streak += 1
+                self.limit = max(1, min(self.limit, self.active) - 1)
+                pause = RATE_LIMIT_PAUSE[min(self.streak - 1, len(RATE_LIMIT_PAUSE) - 1)]
+                self.until = max(self.until, now + pause)
+                self.last_hit = now
+            return max(0, round(self.until - now)), self.limit
 
 
 # ---------------------------------------------------------------- agents
@@ -197,20 +226,21 @@ def build_hint(state, strategy, custom):
     return ' '.join(parts)
 
 
-def attempt_job(state, strategy, custom, args, cooldown, campaign):
+def attempt_job(state, strategy, custom, args, gate, campaign):
     pair = state.pair
     hint = build_hint(state, strategy, custom)
     event = {'pair': pair.id, 'mock': False, 'hint': custom or strategy.prompt, 'strategy': strategy.key,
              'kind': strategy.kind, 'response_format': strategy.response_format}
     started = time.monotonic()
     generator_source = ''
-    cooldown.wait()
     try:
         max_tokens = 6144 if strategy.response_format == 'generator' else 4096
-        data, hypothesis = provider.generate(pair, False, args.timeout, max_tokens, hint,
-                                             strategy.response_format, focus=strategy.focus,
-                                             temperature=args.temperature)
-        cooldown.ok()
+        with gate:
+            started = time.monotonic()
+            data, hypothesis = provider.generate(pair, False, args.timeout, max_tokens, hint,
+                                                 strategy.response_format, focus=strategy.focus,
+                                                 temperature=args.temperature)
+        gate.ok()
         if strategy.response_format == 'generator':
             generator_source = data.decode('utf-8', errors='replace')
             event['generator'] = generator_source
@@ -220,7 +250,9 @@ def attempt_job(state, strategy, custom, args, cooldown, campaign):
         text = str(error)
         history.provider_event(campaign, {**event, 'verdict': 'provider_error', 'reason': text})
         if text.startswith('HTTP 429'):
-            return Outcome('rate_limited', pair.id, strategy, reason=f'пауза {cooldown.hit()} с')
+            pause, limit = gate.hit()
+            return Outcome('rate_limited', pair.id, strategy,
+                           reason=f'пауза {pause} с, одновременных запросов теперь {limit}')
         verdict = 'format_error' if isinstance(error, provider.CompletionFormatError) else 'provider_error'
         if verdict == 'provider_error' and 'генератор' in text.lower():
             verdict = 'generator_error'
@@ -242,7 +274,8 @@ def attempt_job(state, strategy, custom, args, cooldown, campaign):
     if result.get('infrastructure'):
         outcome.fatal = result.get('reason', 'Среда запуска недоступна')
     if verdict == 'candidate' and not state.done:
-        outcome.confirmation = confirm(pair, data, result, generator_source, args)
+        with gate:
+            outcome.confirmation = confirm(pair, data, result, generator_source, args)
     return outcome
 
 
@@ -272,7 +305,7 @@ class Hunt:
     def __init__(self, args):
         self.args = args
         self.console = Console()
-        self.cooldown = Cooldown()
+        self.gate = Gate(args.workers)
         self.campaign = args.state
         self.archive = Archive(args.archive)
         self.rng = strategies.new_rng(args.seed)
@@ -347,7 +380,8 @@ class Hunt:
         with ThreadPoolExecutor(self.args.workers) as pool:
             try:
                 while True:
-                    while len(futures) < self.args.workers and time.monotonic() < deadline:
+                    # Keep one job more than the current Qwen limit: it does its local check meanwhile.
+                    while len(futures) < min(self.args.workers, self.gate.limit + 1) and time.monotonic() < deadline:
                         job = self.next_job(states, futures)
                         if job is None:
                             break
@@ -357,7 +391,7 @@ class Hunt:
                             _, state, strategy, custom = job
                             state.in_flight += 1
                             future = pool.submit(attempt_job, state, strategy, custom, self.args,
-                                                 self.cooldown, self.campaign)
+                                                 self.gate, self.campaign)
                         futures[future] = job
                     if not futures:
                         if time.monotonic() >= deadline:
@@ -391,11 +425,12 @@ class Hunt:
         if cache.is_file():
             return Outcome('review', state.pair.id, findings=json.loads(cache.read_text(encoding='utf-8')),
                            reason='из кэша')
-        self.cooldown.wait()
-        findings, error = review_agent(state.pair, self.args)
+        with self.gate:
+            findings, error = review_agent(state.pair, self.args)
         if error.startswith('HTTP 429'):
-            self.cooldown.hit()
+            self.gate.hit()
             return Outcome('review', state.pair.id, findings=None, reason=error)
+        self.gate.ok()
         if not error:
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps(findings, ensure_ascii=False, indent=1), encoding='utf-8')
@@ -502,7 +537,7 @@ class Hunt:
     def print_status(self, states, running):
         counts = Counter(s.done or 'ищем' for s in states.values())
         self.console.line(f'── {self.console.elapsed() / 60:.1f} мин · попыток {self.stats["attempts"]} '
-                          f'(в работе {running}) · найдено {counts["found"]} · ищем {counts["ищем"]} · '
+                          f'(в работе {running}, лимит Qwen {self.gate.limit}) · найдено {counts["found"]} · ищем {counts["ищем"]} · '
                           f'взломано ранее {counts["hacked"]} · исчерпано {counts["exhausted"]} · '
                           f'отправок {self.submissions}')
 

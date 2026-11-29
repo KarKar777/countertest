@@ -207,7 +207,8 @@ def confirm(pair, data, result, generator_source, args):
 # ---------------------------------------------------------------- one attempt
 
 def build_hint(state, strategy, custom):
-    parts = [custom or strategy.prompt]
+    parts = [custom or strategy.prompt,
+             'Пиши кратко: каждая гипотеза и план — одно-два предложения, иначе ответ обрежется.']
     if strategy.key == 'review' and state.findings:
         finding = state.findings[(state.attempts) % len(state.findings)]
         lines = state.pair.candidate.decode('utf-8', errors='replace').splitlines()
@@ -522,7 +523,7 @@ class Hunt:
             self.console.line('Ищу: ' + ', '.join(todo))
 
     def print_attempt(self, state, outcome):
-        verdict = {'match': 'совпало', 'candidate': '★ РАСХОЖДЕНИЕ', 'invalid_input': 'вход недопустим',
+        verdict = {'match': 'не сломалось (ответы совпали)', 'candidate': '★ РАСХОЖДЕНИЕ', 'invalid_input': 'вход недопустим',
                    'duplicate': 'повтор уже проверенного входа',
                    'format_error': 'плохой ответ Qwen', 'provider_error': 'ошибка API',
                    'generator_error': 'генератор упал', 'inconclusive': 'неясно'}.get(outcome.verdict, outcome.verdict)

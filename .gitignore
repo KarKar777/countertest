@@ -12,3 +12,6 @@ private/
 *.in
 *.sqlite3*
 client.py
+.DS_Store
+problems/
+*.pdf

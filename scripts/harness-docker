@@ -1,0 +1,17 @@
+#!/bin/sh
+# Run the harness inside Linux (Docker) with the original bubblewrap sandbox.
+# Usage: scripts/harness-docker check --archive private/problems.zip --pair 1-1 --input x.in
+#        HARNESS_MODULE=harness.batch scripts/harness-docker --archive ... --budget 10
+set -eu
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+IMAGE=${HARNESS_IMAGE:-countertest-harness}
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  docker build -q -t "$IMAGE" "$ROOT" >/dev/null
+fi
+TTY=""
+[ -t 0 ] && [ -t 1 ] && TTY="-it"
+# bubblewrap needs to create namespaces inside the container.
+exec docker run --rm $TTY --privileged \
+  -v "$ROOT":/repo -w /repo \
+  -e QWEN_API_KEY -e HACK_TOKEN -e HACK_TOKEN_FILE -e QWEN_BASE_URL -e HACK_STATE -e HACK_CLIENT \
+  --entrypoint python3 "$IMAGE" -m "${HARNESS_MODULE:-harness}" "$@"

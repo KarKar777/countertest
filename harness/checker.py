@@ -3,13 +3,15 @@ from hashlib import sha256
 import re
 
 
-from . import validators_a, validators_b
+from . import radio, validators_a, validators_b
 from .validators_b import ReviewRequired
 
 
-VERSION = 'semantic-and-validity-2'
-VALIDATORS = {**validators_a.VALIDATORS, **validators_b.VALIDATORS}
+VERSION = 'semantic-and-validity-3'
+VALIDATORS = {**validators_a.VALIDATORS, **validators_b.VALIDATORS, radio.STATEMENT: radio.validate}
 CHECKERS = {}
+# Judges see the input and both outputs and return (verdict, reason) themselves.
+JUDGES = {radio.STATEMENT: radio.judge}
 
 
 def tournament(data, output):
@@ -81,6 +83,9 @@ def fur_manager(data, output):
 
 
 def compare(pair, data, reference, candidate, semantics):
+    judge = JUDGES.get(sha256(pair.statement.encode()).hexdigest()) if semantics else None
+    if judge is not None:
+        return judge(data, reference, candidate)
     checker = CHECKERS.get(sha256(pair.statement.encode()).hexdigest()) if semantics else None
     if checker is None:
         return ('match', 'Выводы совпадают по токенам') if reference.split() == candidate.split() else (

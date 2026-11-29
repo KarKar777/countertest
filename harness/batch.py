@@ -13,6 +13,7 @@ import sys
 import time
 
 from . import history as check_history
+from . import submit as auto_submit
 from .provider import RESPONSE_FORMATS
 from .source import Archive
 
@@ -126,6 +127,7 @@ def run(args, db):
                 break
             if total >= args.budget:
                 output(status='budget_exhausted', attempts=total, next_pair=pair)
+                finish_submissions(args)
                 return 0
             with db:
                 reservation = db.execute(
@@ -153,7 +155,10 @@ def run(args, db):
             output(pair=pair, pass_number=args.pass_number, attempt=index+1,
                    batch_attempt_id=reservation, **result)
             if verdict in {'provider_error', 'infrastructure_error'}:
+                finish_submissions(args)
                 return 2
+            if verdict == 'candidate':
+                send(args, wait=False)
             if verdict in {'candidate', 'inconclusive'}:
                 break
             history.append({'verdict': verdict, 'result': json.dumps(result)})
@@ -161,7 +166,23 @@ def run(args, db):
                 "SELECT result FROM attempts WHERE pair=? AND verdict='candidate'", (pair,))):
             output(pair=pair, status='deferred')
     output(status='pass_finished', attempts=total, pass_number=args.pass_number)
+    finish_submissions(args)
     return 0
+
+
+def send(args, wait):
+    if getattr(args, 'submitter', None) is None:
+        return
+    try:
+        result = args.submitter.submit(wait=wait)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        result = {'status': 'error', 'reason': str(error)}
+    output(event='auto_submit', **result)
+
+
+def finish_submissions(args):
+    """Send candidates that are still waiting for the interval before the batch exits."""
+    send(args, wait=True)
 
 
 def main(argv=None):
@@ -182,7 +203,12 @@ def main(argv=None):
     parser.add_argument('--reject-attempt', type=positive, metavar='BATCH_ID',
                         help='record a manual rejection and make this pair eligible again')
     parser.add_argument('--reason', help='reason for rejecting that candidate')
+    parser.add_argument('--auto-submit', action='store_true',
+                        help='send every new live-Qwen candidate through the official client.py')
+    auto_submit.add_arguments(parser)
     args = parser.parse_args(argv)
+    if args.auto_submit and args.mock:
+        parser.error('--auto-submit sends only live Qwen candidates; it cannot be combined with --mock')
     if (args.reject_attempt is not None) != bool(args.reason and args.reason.strip()):
         parser.error('--reject-attempt requires a nonempty --reason')
     if args.model_timeout > 300 or args.max_tokens > 32768:
@@ -195,6 +221,11 @@ def main(argv=None):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             # Keep the lock until any in-flight request exits, even if the coordinator is killed.
             args.lock_fd = lock.fileno()
+            args.submitter = None
+            if args.auto_submit and args.reject_attempt is None:
+                args.submitter = auto_submit.Submitter(
+                    args.archive, args.state, client=args.client, interval=args.submit_interval,
+                    unvalidated=args.submit_unvalidated)
             with closing(sqlite3.connect(directory / (key + '.sqlite3'))) as db:
                 return run(args, db)
     except BlockingIOError:

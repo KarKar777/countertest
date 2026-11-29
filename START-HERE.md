@@ -4,7 +4,7 @@
 
 ## Воспроизвести за один прогон
 
-Нужен Linux, Python 3.11+, bubblewrap, libseccomp и g++ для задач на C++. Python-пакеты устанавливать не требуется. Возьмите выданный организаторами `problems.zip`, создайте каталог `private/` в распакованной папке и положите архив туда. В этой же папке выполните:
+Нужен Linux (Python 3.11+, bubblewrap, libseccomp, g++) или macOS (Python 3.11+, `brew install gcc@13`, изоляция через встроенный `sandbox-exec`). На любой ОС с Docker можно вызывать `scripts/harness-docker` вместо `python3 -m harness`. Подробности в разделе «Установка» в `README.md`. Python-пакеты устанавливать не требуется. Возьмите выданный организаторами `problems.zip`, создайте каталог `private/` в распакованной папке и положите архив туда. В этой же папке выполните:
 
 ```sh
 python3 -m harness list --archive private/problems.zip

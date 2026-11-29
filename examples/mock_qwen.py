@@ -18,8 +18,8 @@ class Mock(BaseHTTPRequestHandler):
             return
         result = {'input': '2\n', 'hypothesis': 'n = 2 допустимо; 2*n = 4, но n+1 = 3.'}
         if prompt.get('response_format') == 'generator':
-            result['generator'] = 'print(2)'
-            del result['input']
+            result = {'hypotheses': ['На n = 2 удвоение отличается от прибавления единицы.'],
+                      'selected': 1, 'hypothesis': result['hypothesis'], 'generator': 'print(2)'}
         body = json.dumps({'choices': [{'message': {'content': json.dumps(result)}}]}).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')

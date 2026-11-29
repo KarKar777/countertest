@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from harness.__main__ import main
+from harness.__main__ import main, run_generator
 from harness.history import events
 from harness.provider import ProviderError, parse_completion
 
@@ -32,6 +32,10 @@ class ProviderFormatTests(unittest.TestCase):
         self.assertEqual(parse_completion(completion(f'<think>{ALTERNATIVE}</think>\n```json\n{ANSWER}\n```')),
                          expected)
         self.assertEqual(parse_completion(completion(ANSWER, reasoning_content=ALTERNATIVE)), expected)
+
+    def test_literal_line_breaks_in_fenced_input(self):
+        content = '```json\n{"input":"2\r\n3 4\n","hypothesis":"example"}\n```'
+        self.assertEqual(parse_completion(completion(content)), (b'2\r\n3 4\n', 'example'))
 
     def test_rejects_ambiguous_or_malformed_content(self):
         for content in [
@@ -60,15 +64,37 @@ class ProviderFormatTests(unittest.TestCase):
 
     def test_generator_mode_requires_python_source_field(self):
         source = 'print(2)\n'
-        answer = {'generator': source, 'hypothesis': 'test'}
+        answer = {'hypotheses': ['a', 'b'], 'selected': 2, 'hypothesis': 'test', 'generator': source}
         self.assertEqual(parse_completion(completion(json.dumps(answer)), 'generator'),
-                         (source.encode(), 'test'))
+                         (source.encode(), '1. a\n2. b\nВыбрана №2. test'))
         with self.assertRaises(ProviderError):
             parse_completion(completion(json.dumps(answer)))
         for content in [ANSWER, json.dumps({**answer, 'input': '2'}),
-                        json.dumps({**answer, 'generator': ' '})]:
+                        json.dumps({**answer, 'generator': ' '}),
+                        json.dumps({**answer, 'selected': 3}), json.dumps({**answer, 'hypotheses': []}),
+                        json.dumps({'generator': source, **answer})]:
             with self.subTest(content=content), self.assertRaises(ProviderError):
                 parse_completion(completion(content), 'generator')
+
+    def test_integer_input_in_generator_field(self):
+        for source, expected in [(b'0', b'0\n'), (b'0\n', b'0\n'), (b'-3\r\n', b'-3\r\n')]:
+            self.assertEqual(run_generator(source), expected)
+        with self.assertRaisesRegex(ProviderError, 'пустой stdout'):
+            run_generator(b'x = 0')
+
+    def test_hypothesis_shapes_preserve_numbering(self):
+        for options, selected, summary in [
+            ('one', 1, '1. one'),
+            (['one', {'id': 2, 'claim': 'two', 'why': 'reason'}], 2,
+             '1. one\n2. claim: two | why: reason'),
+        ]:
+            answer = {'hypotheses': options, 'selected': selected, 'hypothesis': 'plan', 'generator': 'pass'}
+            self.assertEqual(parse_completion(completion(json.dumps(answer)), 'generator'),
+                             (b'pass', f'{summary}\nВыбрана №{selected}. plan'))
+        for options, diagnostic in [([{'id': 1}], r'hypotheses\[0\]'), (['a'] * 4, 'элементов 4')]:
+            answer = {'hypotheses': options, 'selected': 1, 'hypothesis': 'plan', 'generator': 'pass'}
+            with self.assertRaisesRegex(ProviderError, diagnostic):
+                parse_completion(completion(json.dumps(answer)), 'generator')
 
     def test_logs_only_bounded_format_metadata(self):
         response = completion(f'<think>{SECRET_FIXTURE}</think>\n```json\n{{\n```',

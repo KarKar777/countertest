@@ -77,9 +77,15 @@ def reviewed_rows(entries, connection, rejected):
 
 def make_bundle(manifest_path, history, output, *, synthetic=False):
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if output.resolve() == manifest_path.resolve():
+        raise ValueError("Выходной путь совпадает с входным файлом")
+    return write_bundle(manifest, history, output, synthetic=synthetic)
+
+
+def write_bundle(manifest, history, output, *, synthetic=False):
     if output.suffix.lower() != ".zip":
         raise ValueError("Имя выходного файла должно оканчиваться на .zip")
-    if output.resolve() in {manifest_path.resolve(), history.resolve()}:
+    if output.resolve() == history.resolve():
         raise ValueError("Выходной путь совпадает с входным файлом")
     expected_origin = "synthetic" if synthetic else "organizer-qwen"
     entries = approved_entries(manifest, expected_origin)

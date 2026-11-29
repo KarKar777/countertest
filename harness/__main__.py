@@ -1,4 +1,5 @@
 import argparse
+import re
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -96,6 +97,9 @@ def check(pair, data, state, semantics, hypothesis):
 
 
 def run_generator(source):
+    # Qwen sometimes puts a complete one-integer input in the generator field.
+    if re.fullmatch(rb'[+-]?[0-9]+(?:\r?\n)?', source):
+        return source if source.endswith(b'\n') else source + b'\n'
     try:
         result = runner.Sandbox().run(source, 'py', b'', 5, 256, output_limit=INPUT_LIMIT + 1)
     except OSError:

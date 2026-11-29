@@ -22,6 +22,10 @@ class ProviderError(ValueError):
     pass
 
 
+class CompletionFormatError(ProviderError):
+    """The model returned content that cannot be used for this request."""
+
+
 class NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -69,11 +73,17 @@ def parse_completion(raw, response_format='input'):
     details = [f'байт={len(raw)}']
 
     def error(stage, cause):
-        return ProviderError(f"Ответ Qwen не разобран на этапе «{stage}» ({', '.join(details)}). Причина — {cause}.")
+        error_type = ProviderError if stage == 'ответ API' else CompletionFormatError
+        return error_type(f"Ответ Qwen не разобран на этапе «{stage}» ({', '.join(details)}). Причина — {cause}.")
 
     def read_json(value, stage):
         try:
-            return json.loads(value, object_pairs_hook=unique_object, parse_constant=reject_constant)
+            # Some models put literal line breaks inside a quoted stdin string.
+            multiline = stage == 'кандидат' and response_format == 'input'
+            if multiline and re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', value):
+                raise ValueError
+            return json.loads(value, strict=not multiline, object_pairs_hook=unique_object,
+                              parse_constant=reject_constant)
         except DuplicateKey:
             raise error(stage, 'повторяющийся ключ JSON') from None
         except json.JSONDecodeError as failure:
@@ -146,10 +156,36 @@ def parse_completion(raw, response_format='input'):
     if other_format in candidate:
         raise error('кандидат', f'поле {other_format} не ожидается в режиме {response_format}')
     data, hypothesis = candidate.get(response_format), candidate.get('hypothesis')
+    if response_format == 'input' and set(candidate) == {'input'} and isinstance(data, str) and data.strip():
+        hypothesis = 'Qwen вернул вход без пояснения'
     if not isinstance(data, str) or not isinstance(hypothesis, str) or not hypothesis.strip():
         raise error('кандидат', f'ожидались строки {response_format} и hypothesis с непустой гипотезой')
-    if response_format == 'generator' and not data.strip():
-        raise error('кандидат', 'ожидался непустой генератор')
+    if response_format == 'generator':
+        if list(candidate) != ['hypotheses', 'selected', 'hypothesis', 'generator']:
+            raise error('генератор', 'ожидались поля hypotheses, selected, hypothesis, generator в таком порядке')
+        options = candidate['hypotheses']
+        if isinstance(options, str):
+            options = [options]
+        if not isinstance(options, list):
+            raise error('генератор', f'hypotheses: ожидался список, получен {type(options).__name__}')
+        if not 1 <= len(options) <= 3:
+            raise error('генератор', f'hypotheses: получено элементов {len(options)}, ожидалось 1–3')
+        proposals = []
+        for index, item in enumerate(options, 1):
+            if isinstance(item, dict):
+                # Some completions separate the claim and its justification into fields.
+                parts = [f'{key}: {value.strip()}' for key, value in item.items()
+                         if key not in ('id', 'index', 'number') and isinstance(value, str) and value.strip()]
+                item = ' | '.join(parts)
+            if not isinstance(item, str) or not item.strip():
+                raise error('генератор', f'hypotheses[{index - 1}]: отсутствует текст гипотезы')
+            proposals.append(f'{index}. {item.strip()}')
+        selected = candidate['selected']
+        if type(selected) is not int or not 1 <= selected <= len(options):
+            raise error('генератор', 'selected должен указывать номер предложенной гипотезы начиная с 1')
+        if not data.strip():
+            raise error('кандидат', 'ожидался непустой генератор')
+        hypothesis = '\n'.join([*proposals, f'Выбрана №{selected}. {hypothesis.strip()}'])
     try:
         hypothesis.encode('utf-8')
         return data.encode('utf-8'), hypothesis.strip()
@@ -204,10 +240,21 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format):
         )
     if response_format == 'generator':
         instructions += (
-            'Верни только JSON-объект со строками generator и hypothesis. '
+            'Верни единственный JSON-объект. Заполняй поля строго по порядку. '
+            'Форма ответа: {"hypotheses":["текст гипотезы"],"selected":1,'
+            '"hypothesis":"план проверки","generator":"print(42)"}. Это пример формы, число замени по задаче. '
+            'Сначала hypotheses: массив из 1–3 непустых JSON-строк с различными гипотезами о математическом '
+            'результате на допустимых данных. Для каждой назови свойство входа и конкретное '
+            'различие в вычислениях эталона и решения. Учитывай hint и предыдущие попытки. '
+            'Затем selected: номер наиболее обоснованной гипотезы, начиная с 1. '
+            'Затем hypothesis: краткий план проверки выбранной гипотезы, обоснование '
+            'допустимости и ожидаемый результат. Учитывай погрешность и альтернативные '
+            'допустимые ответы. Проверяй смысл ответа, а не сбои, таймауты или ресурсы. '
+            'Только затем generator: реализуй вход с указанным свойством для выбранной гипотезы. '
             'В generator помести исполняемый исходник Python 3 без обёртки Markdown. '
             'Используй только стандартную библиотеку. Скрипт должен без stdin, аргументов '
             'и внешних файлов детерминированно напечатать в stdout ровно один полный вход. '
+            'Обязательно вызови print(...) или sys.stdout.write(...); голое значение в скрипте ничего не печатает. '
             'При использовании random задай фиксированный seed. Размер входа до 15 МиБ. '
             'В hypothesis объясни допустимость входа и ожидаемое различие алгоритмов.'
         )

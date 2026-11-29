@@ -1,14 +1,3 @@
 __pycache__/
 *.py[cod]
-.harness/
-.hack/
-campaign/
-local/
-private/
-.secrets/
-.env
-*.token
-*.zip
-*.in
 *.sqlite3*
-client.py

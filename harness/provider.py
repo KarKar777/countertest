@@ -358,6 +358,9 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format, focus='ans
             'Используй только стандартную библиотеку. Скрипт должен без stdin, аргументов '
             'и внешних файлов детерминированно напечатать в stdout ровно один полный вход. '
             'Обязательно вызови print(...) или sys.stdout.write(...); голое значение в скрипте ничего не печатает. '
+            'Без импорта доступны RandomInt(lo,hi), RandomArray(n,lo,hi,distinct=0), RandomPermutation(n), '
+            'RandomString(n,alphabet), RandomTree(n,idx,mode), RandomGraph(n,idx,connected,m), RandomDAG(n,idx,m), '
+            'AddWeights(edges,lo,hi) (idx=1 — нумерация с 1, mode=2 — глубокое дерево). '
             'При использовании random задай фиксированный seed. Размер входа до 15 МиБ. '
             'В hypothesis объясни допустимость входа и ожидаемое различие алгоритмов.'
         )

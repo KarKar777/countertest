@@ -188,6 +188,20 @@ class StressTest(unittest.TestCase):
         self.assertEqual(len(outputs), 5)
 
 
+class OlympLibraryTest(unittest.TestCase):
+    def test_generators_can_use_olymp_helpers(self):
+        from harness.__main__ import run_generator
+        try:
+            runner.Sandbox()
+        except runner.Unavailable as error:
+            self.skipTest(str(error))
+        out = run_generator(b'from generator import RandomPermutation\nprint(*RandomPermutation(4))\n'
+                            b'print(len(RandomTree(5, 1, 2)))')
+        first, second = out.decode().split('\n')[:2]
+        self.assertEqual(sorted(map(int, first.split())), [1, 2, 3, 4])
+        self.assertEqual(second, '4')
+
+
 class StrategyTest(unittest.TestCase):
     def test_choice_covers_all_kinds_and_honours_focus(self):
         with tempfile.TemporaryDirectory() as tmp:

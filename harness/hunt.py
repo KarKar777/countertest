@@ -361,7 +361,14 @@ class Hunt:
     # -- setup
     def select_pairs(self):
         available = [key for key, _ in self.archive.list()]
-        wanted = [p for p in self.args.pairs if p != 'all'] or available
+        wanted = []
+        for token in self.args.pairs:
+            if token == 'all':
+                continue
+            # A bare task number selects all its pairs: "5" -> 5-1 ... 5-5.
+            matches = [key for key in available if key.split('-')[0] == token] if '-' not in token else [token]
+            wanted.extend(matches or [token])
+        wanted = list(dict.fromkeys(wanted)) or available
         unknown = sorted(set(wanted) - set(available))
         if unknown:
             raise ValueError('В архиве нет пар: ' + ', '.join(unknown))
@@ -720,7 +727,7 @@ class Hunt:
 def parser():
     root = argparse.ArgumentParser(prog='./run.sh qwen', description=__doc__,
                                    formatter_class=argparse.RawDescriptionHelpFormatter)
-    root.add_argument('pairs', nargs='*', help='ID пар (по умолчанию все); all — тоже все')
+    root.add_argument('pairs', nargs='*', help='задачи или пары: 5 (все пары задачи 5), 4-5; по умолчанию все')
     root.add_argument('--workers', type=int, default=int(os.environ.get('HUNT_WORKERS', 2)),
                       help='параллельных запросов к Qwen (по умолчанию 2: сервер держит ~1 генерацию на ключ)')
     root.add_argument('--attempts', type=int, default=12,

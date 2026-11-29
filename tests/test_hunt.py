@@ -95,6 +95,11 @@ class HuntTest(unittest.TestCase):
                                                '--workers', '1')
                 self.assertIn(expected, text)
 
+    def test_task_number_selects_all_its_pairs(self):
+        code, text = self.run_hunt('1', '--attempts', '1')
+        self.assertIn('Ищу: 1-1', text)
+        self.assertNotIn('2-1', text.split('Ищу:')[1].splitlines()[0])
+
     def test_agent_rejection_keeps_searching(self):
         code, text = self.run_hunt('1-1', ask=lambda *a, **k: {'valid': False, 'reason': 'n вне диапазона'})
         self.assertIn('✘ отклонён: Агент-валидатор: n вне диапазона', text)

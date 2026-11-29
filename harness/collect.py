@@ -10,7 +10,7 @@ from .history import check_id, rejected_checks
 from .source import Archive
 
 
-def collect(archive_path, database, reviews=None, *, review_candidate=None, rejections=None):
+def collect(archive_path, database, reviews=None, *, review_candidate=None, rejections=None, pairs=None, answers_only=False):
     archive = Archive(archive_path)
     candidates = {}
     reviews = reviews or {}
@@ -27,6 +27,8 @@ def collect(archive_path, database, reviews=None, *, review_candidate=None, reje
         """
         seen = set()
         for event_json, identifier, pair, data, check_json in db.execute(query):
+            if pairs is not None and pair not in pairs:
+                continue
             event = json.loads(event_json)
             if identifier in seen or identifier in rejected or event.get('mock') is not False or not check_json:
                 continue
@@ -42,7 +44,7 @@ def collect(archive_path, database, reviews=None, *, review_candidate=None, reje
                 continue
             reference = result.get('reference', {})
             solution = result.get('solution', {})
-            if reference.get('status') != 'ok':
+            if reference.get('status') != 'ok' or (answers_only and solution.get('status') != 'ok'):
                 continue
             item = {
                 'pair': pair,

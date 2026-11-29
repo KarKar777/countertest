@@ -126,6 +126,21 @@ def parse_completion(raw, response_format='input'):
             raise error('сообщение', 'ожидался один завершённый блок JSON')
         body = payload
 
+    if response_format == 'self_hint':
+        proposal = read_json(body, 'подсказка')
+        if not isinstance(proposal, dict) or set(proposal) != {'hint'}:
+            raise error('подсказка', 'ожидался объект с полем hint')
+        hint = proposal['hint']
+        if hint is None:
+            return None
+        if not isinstance(hint, str) or not hint.strip():
+            raise error('подсказка', 'ожидалась непустая строка или null')
+        try:
+            hint.encode('utf-8')
+        except UnicodeError:
+            raise error('подсказка', 'поле hint не кодируется в UTF-8') from None
+        return hint.strip()
+
     if response_format == 'review':
         review = read_json(body, 'ревью')
         if not isinstance(review, dict) or review.keys() != {'findings'}:
@@ -196,6 +211,10 @@ def generate(pair, mock, timeout, max_tokens, hint, response_format='input'):
     return _complete(pair, mock, timeout, max_tokens, hint, response_format)
 
 
+def suggest_hint(pair, hint):
+    return _complete(pair, False, 90, 1024, hint, 'self_hint')
+
+
 def review(pair, mock, timeout, max_tokens, hint):
     return _complete(pair, mock, timeout, max_tokens, hint, 'review')
 
@@ -220,7 +239,15 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format):
         'hint': hint,
         'response_format': response_format,
     }, ensure_ascii=False)
-    if response_format == 'review':
+    if response_format == 'self_hint':
+        instructions = (
+            'Изучи условие и сравни математические результаты двух алгоритмов. Предложи свою короткую '
+            'идею проверки корректности на небольшом допустимом входе, учитывая общий ориентир '
+            'и ранее проверенные входы. Назови свойство данных и способ независимо определить '
+            'правильный ответ. Рассматривай только нормально завершающиеся вычисления. '
+            'Верни JSON {"hint":"твоя идея"} либо {"hint":null}, если отдельной идеи нет.'
+        )
+    elif response_format == 'review':
         instructions = (
             'Проведи статическое ревью solution_source по условию задачи. '
             'Сверь размеры массивов, выражения индексации и границы циклов '

@@ -35,7 +35,7 @@ def write_candidate(path, data):
     pending.replace(path)
 
 
-def check(pair, data, state, semantics, hypothesis):
+def check(pair, data, state, semantics, hypothesis, sandbox=None):
     if len(data) > INPUT_LIMIT:
         raise ValueError('Вход превышает 15 МиБ')
     settings = {'runner': runner.VERSION, 'checker': checker.VERSION,
@@ -69,7 +69,7 @@ def check(pair, data, state, semantics, hypothesis):
         else:
             result['input_status'] = 'validated'
     try:
-        sandbox = runner.Sandbox()
+        sandbox = sandbox or runner.Sandbox()
         reference = sandbox.run(pair.reference, pair.reference_language, data,
                                 pair.cpu_seconds, pair.memory_mib)
         solution = sandbox.run(pair.candidate, pair.language, data,
@@ -83,7 +83,7 @@ def check(pair, data, state, semantics, hypothesis):
         result[role] = details
     if reference.status != 'ok':
         return done('inconclusive', f'Эталон {reference.status}, решение {solution.status}')
-    if solution.status in ('runtime_error', 'cpu_timeout'):
+    if solution.status in ('runtime_error', 'cpu_timeout', 'memory_limit'):
         verdict, reason = 'candidate', f'Эталон завершился, решение получило {solution.status}'
     elif solution.status != 'ok':
         return done('inconclusive', f'Результат решения требует дополнительной проверки: {solution.status}')

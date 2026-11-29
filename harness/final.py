@@ -40,10 +40,10 @@ def prepare_archive(source, temporary):
 def select(archive, tasks):
     available = [pair for pair, _ in Archive(archive).list()]
     task_ids = {pair.split('-')[0] for pair in available}
-    unknown = set(tasks) - task_ids
+    unknown = set(tasks) - task_ids - set(available)
     if unknown:
         raise ValueError('В архиве нет задач: ' + ', '.join(sorted(unknown)))
-    pairs = [pair for pair in available if not tasks or pair.split('-')[0] in tasks]
+    pairs = [pair for pair in available if not tasks or pair in tasks or pair.split('-')[0] in tasks]
     if not pairs:
         raise ValueError('Нет пар. Ожидается каталог N/ с N-M.py или N-M.cpp.')
     return pairs
@@ -79,28 +79,38 @@ def run(args, temporary, started):
     if not env.get('HACK_TOKEN') and not Path(env['HACK_TOKEN_FILE']).is_file():
         raise ValueError('Для client.py задайте HACK_TOKEN или HACK_TOKEN_FILE.')
     common = ['--archive', str(archive), '--state', str(state)]
-    search_end = deadline - SUBMISSION_RESERVE
     print(f'Задач: {count}, пар: {len(pairs)}. Состояние: {state}', flush=True)
+    groups = {}
+    for pair in pairs:
+        groups.setdefault(pair.split('-')[0], []).append(pair)
+    result = 0
     with (state / 'final.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        search = [sys.executable, '-m', 'harness.hunt', *pairs, *common, '--submit',
-                  '--attempts', str(args.attempts), '--timeout', '45', '--no-skip-hacked',
-                  '--minutes', str(max(.001, (search_end - time.monotonic() - 50) / 60))]
-        code = run_until(search, search_end, {**env, 'HARNESS_SEARCH_DEADLINE': str(search_end)})
-        if code is None:
-            print('Бюджет поиска исчерпан. Отправляю сохранённые подтверждения.', flush=True)
-        final = run_until([sys.executable, '-m', 'harness.submit', *common, '--client',
-                           str(PROJECT / 'client.py'), '--submit-interval', '31', '--wait'], deadline, env)
-        if final is None:
-            raise TimeoutError('Истёк срок финальной отправки. Проверьте журнал submissions.')
-        return code or final
+        for index, (task, selected) in enumerate(groups.items()):
+            now = time.monotonic()
+            start = started if index == 0 else now
+            task_end = min(start + SECONDS_PER_TASK - 3, now + (deadline - now) / (count - index))
+            search_end = task_end - SUBMISSION_RESERVE
+            print(f'Задача {task}: {", ".join(selected)}', flush=True)
+            search = [sys.executable, '-m', 'harness.hunt', *selected, *common, '--submit',
+                      '--attempts', str(args.attempts), '--timeout', '45', '--no-skip-hacked',
+                      '--minutes', str(max(.001, (search_end - now - 50) / 60))]
+            code = run_until(search, search_end, {**env, 'HARNESS_SEARCH_DEADLINE': str(search_end)})
+            if code is None:
+                print('Бюджет поиска исчерпан. Отправляю сохранённые подтверждения.', flush=True)
+            final = run_until([sys.executable, '-m', 'harness.submit', *common, '--client',
+                               str(PROJECT / 'client.py'), '--submit-interval', '31', '--wait'], task_end, env)
+            if final is None:
+                print(f'Задача {task}: истёк срок отправки.', file=sys.stderr)
+            result = result or code or (1 if final is None else final)
+    return result
 
 
 def main(argv=None):
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('input', type=Path, help='ZIP, каталог задач или каталог одной задачи N/')
-    parser.add_argument('tasks', nargs='*', help='номера выбранных задач; по умолчанию все')
+    parser.add_argument('tasks', nargs='*', help='номера задач или пар N-M; по умолчанию все')
     parser.add_argument('--state', type=Path, default=PROJECT / 'campaign' / 'final')
     parser.add_argument('--attempts', type=int, default=10, choices=range(1, 201), metavar='1..200')
     args = parser.parse_args(argv)

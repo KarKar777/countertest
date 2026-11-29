@@ -127,6 +127,18 @@ def parse_completion(raw, response_format='input'):
             raise error('сообщение', 'ожидался один завершённый блок JSON')
         body = payload
 
+    if response_format == 'plain':
+        parsed = re.fullmatch(
+            r'HYPOTHESIS: ([^\n]+)\nREFERENCE: ([^\n]+)\nSOLUTION: ([^\n]+)\nBEGIN_INPUT\n(.*?)\nEND_INPUT',
+            body.replace('\r\n', '\n'), re.DOTALL)
+        if not parsed:
+            raise error('кандидат', 'ожидались гипотеза, два прогноза и блок BEGIN_INPUT/END_INPUT')
+        idea, reference, solution, data = parsed.groups()
+        try:
+            return data.encode(), f'Прогноз: reference={reference}; solution={solution}. {idea}'
+        except UnicodeError:
+            raise error('кандидат', 'поле не кодируется в UTF-8') from None
+
     if response_format == 'self_hint':
         proposal = read_json(body, 'подсказка')
         if not isinstance(proposal, dict) or set(proposal) != {'hint'}:
@@ -348,6 +360,15 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format, focus='ans
             'Обязательно вызови print(...) или sys.stdout.write(...); голое значение в скрипте ничего не печатает. '
             'При использовании random задай фиксированный seed. Размер входа до 15 МиБ. '
             'В hypothesis объясни допустимость входа и ожидаемое различие алгоритмов.'
+        )
+    elif response_format == 'plain':
+        instructions += (
+            'Верни обычный текст строго по шаблону, без Markdown и JSON. В первых трёх строках '
+            'кратко назови гипотезу и предскажи результаты обеих программ. Затем помести точный '
+            'вход между маркерами. Перенос перед END_INPUT отделяет маркер: если сам вход '
+            'оканчивается переводом строки, оставь перед маркером ещё один перенос. Шаблон:\n'
+            'HYPOTHESIS: гипотеза\nREFERENCE: прогноз эталона\nSOLUTION: прогноз решения\n'
+            'BEGIN_INPUT\nточные байты ввода\nEND_INPUT'
         )
     elif response_format == 'input':
         instructions += (

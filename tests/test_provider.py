@@ -24,6 +24,15 @@ def completion(content, finish_reason='stop', **metadata):
 
 
 class ProviderFormatTests(unittest.TestCase):
+    def test_plain_predictions_and_input(self):
+        prefix = "HYPOTHESIS: equality\nREFERENCE: 2\nSOLUTION: 1\nBEGIN_INPUT\n"
+        for data in (' 1  2 ', '0\n\n', ''):
+            actual, note = parse_completion(completion(prefix + data + '\nEND_INPUT'), 'plain')
+            self.assertEqual(actual, data.encode())
+            self.assertIn('reference=2; solution=1', note)
+        with self.assertRaises(ProviderError):
+            parse_completion(completion(prefix + '0'), 'plain')
+
     def test_extracts_exact_candidate_from_known_wrappers(self):
         expected = (b'  2\n', 'разница')
         self.assertEqual(parse_completion(completion(ANSWER)), expected)

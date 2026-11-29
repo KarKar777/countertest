@@ -26,14 +26,14 @@ class IsolationTest(unittest.TestCase):
 
     def test_memory_limit_is_enforced(self):
         self.assertEqual(self.run_py('x = bytearray(400 * 1024 * 1024)\nprint(len(x))').status,
-                         'runtime_error')
+                         'memory_limit' if sys.platform == 'darwin' else 'runtime_error')
         self.assertEqual(self.run_py('x = bytearray(32 * 1024 * 1024)\nprint(len(x))').status, 'ok')
 
     @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O check is macOS-specific')
     def test_oversized_static_array_fails_like_rlimit_as(self):
         result = self.sandbox.run(b'int a[200000000];int main(){a[5]=1;return a[5]-1;}',
                                   'cpp', b'', 1, 256)
-        self.assertEqual(result.status, 'runtime_error')
+        self.assertEqual(result.status, 'memory_limit')
 
     def test_cpp_falls_back_to_cpp20(self):
         source = (b'#include <cstdio>\nstruct P { int a; int b; };\n'

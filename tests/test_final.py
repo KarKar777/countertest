@@ -33,18 +33,22 @@ class FinalTest(unittest.TestCase):
             final.select(self.archive, ['99'])
 
     def test_selection_deadlines_and_final_retry(self):
-        for tasks, minutes, count in [([], 30, 10), (['4', '10'], 12, 4), (['8'], 6, 2)]:
+        for tasks, minutes, count in [([], 30, 10), (['4', '10'], 12, 4), (['8'], 6, 2), (['8-2'], 6, 1)]:
             with self.subTest(tasks=tasks), patch.dict(os.environ, HACK_TOKEN='synthetic'), \
-                    patch.object(final, 'run_until', side_effect=[None, 0]) as run:
+                    patch.object(final, 'run_until', side_effect=[None, 0] * (minutes // 6)) as run:
                 started = time.monotonic()
                 self.assertEqual(final.main([str(self.archive), *tasks, '--state', str(self.root)]), 0)
-                search, send = run.call_args_list
-                command, cutoff, _ = search.args
-                self.assertEqual(len(command[3:command.index('--archive')]), count)
-                self.assertIn('--submit', command)
-                self.assertEqual(send.args[0][2], 'harness.submit')
-                self.assertAlmostEqual(send.args[1] - started, minutes * 60 - 3, delta=1)
-                self.assertEqual(send.args[1] - cutoff, final.SUBMISSION_RESERVE)
+                calls = run.call_args_list
+                chosen = []
+                for search, send in zip(calls[::2], calls[1::2]):
+                    command, cutoff, _ = search.args
+                    chosen.extend(command[3:command.index('--archive')])
+                    self.assertIn('--submit', command)
+                    self.assertEqual(send.args[0][2], 'harness.submit')
+                    self.assertLessEqual(send.args[1] - started, 360)
+                    self.assertEqual(send.args[1] - cutoff, final.SUBMISSION_RESERVE)
+                self.assertEqual(len(chosen), count)
+                self.assertEqual(len(calls), 2 * (minutes // 6))
 
     def test_synthetic_archive_reaches_client_and_resumes(self):
         try:

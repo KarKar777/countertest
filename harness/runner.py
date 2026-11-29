@@ -125,28 +125,34 @@ class LinuxSandbox:
         if probe.status != 'ok':
             raise Unavailable(probe.stderr.decode('utf-8', errors='replace').strip() or probe.status)
 
+    def prepare(self, directory, source, language, memory_mib):
+        path = Path(directory)
+        (path / f'main.{language}').write_bytes(source)
+        if language == 'py':
+            command = [str(self.python), '-I', '-B', '/work/main.py']
+        else:
+            if not Path('/usr/bin/g++').is_file():
+                raise Unavailable('Для C++ требуется /usr/bin/g++')
+            tag = 'linux-g++'
+            compiled = cached_binary(source, tag, path / 'main')
+            for standard in ([] if compiled else CXX_STANDARDS):
+                compiled = self._run(directory, ['/usr/bin/g++', f'-std={standard}', '-O2', '-pipe',
+                                                  '/work/main.cpp', '-o', '/work/main'],
+                                     b'', 20, 1024, compile_source=True)
+                if compiled.status == 'ok':
+                    store_binary(source, tag, path / 'main')
+                    break
+            if compiled.status != 'ok':
+                return Run('compile_error', compiled.elapsed_ms, compiled.stdout, compiled.stderr)
+            command = ['/work/main']
+        return command
+
     def run(self, source, language, data, cpu_seconds, memory_mib, *, output_limit=OUTPUT_LIMIT):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)
-            (path / f'main.{language}').write_bytes(source)
-            if language == 'py':
-                command = [str(self.python), '-I', '-B', '/work/main.py']
-            else:
-                if not Path('/usr/bin/g++').is_file():
-                    raise Unavailable('Для C++ требуется /usr/bin/g++')
-                compiled = cached_binary(source, 'linux-g++', path / 'main')
-                for standard in ([] if compiled else CXX_STANDARDS):
-                    compiled = self._run(directory, ['/usr/bin/g++', f'-std={standard}', '-O2', '-pipe',
-                                                      '/work/main.cpp', '-o', '/work/main'],
-                                         b'', 20, 1024, compile_source=True)
-                    if compiled.status == 'ok':
-                        store_binary(source, 'linux-g++', path / 'main')
-                        break
-                if compiled.status != 'ok':
-                    return Run('compile_error', compiled.elapsed_ms, compiled.stdout, compiled.stderr)
-                command = ['/work/main']
-            return self._run(directory, command, data, cpu_seconds, memory_mib,
-                             output_limit=output_limit)
+            command = self.prepare(directory, source, language, memory_mib)
+            if isinstance(command, Run):
+                return command
+            return self._run(directory, command, data, cpu_seconds, memory_mib, output_limit=output_limit)
 
     def _run(self, directory, command, data, cpu_seconds, memory_mib,
              compile_source=False, output_limit=OUTPUT_LIMIT):
@@ -299,32 +305,37 @@ class MacSandbox:
             self._compiler = find_mac_compiler()
         return self._compiler
 
+    def prepare(self, directory, source, language, memory_mib):
+        path = Path(directory).resolve()
+        (path / f'main.{language}').write_bytes(source)
+        if language == 'py':
+            command = [str(self.python), '-I', '-B', str(path / 'main.py')]
+        else:
+            compiler, family = self.compiler()
+            extra = ['-isystem', str(self.compat), '-Wno-everything'] if family == 'clang' else []
+            tag = f'mac-{compiler}-{self.version}'
+            compiled = cached_binary(source, tag, path / 'main')
+            for standard in ([] if compiled else CXX_STANDARDS):
+                compiled = self._run(str(path), [str(compiler), f'-std={standard}', '-O2', '-pipe',
+                                                 *extra, str(path / 'main.cpp'), '-o', str(path / 'main')],
+                                     b'', 20, 1024, compile_source=True)
+                if compiled.status == 'ok':
+                    store_binary(source, tag, path / 'main')
+                    break
+            if compiled.status != 'ok':
+                return Run('compile_error', compiled.elapsed_ms, compiled.stdout, compiled.stderr)
+            command = [str(path / 'main')]
+            if macho_static_size(path / 'main') > memory_mib * 1024**2:
+                return Run('memory_limit', compiled.elapsed_ms, b'',
+                           f'[harness] статические данные больше {memory_mib} МиБ'.encode())
+        return command
+
     def run(self, source, language, data, cpu_seconds, memory_mib, *, output_limit=OUTPUT_LIMIT):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory).resolve()
-            (path / f'main.{language}').write_bytes(source)
-            if language == 'py':
-                command = [str(self.python), '-I', '-B', str(path / 'main.py')]
-            else:
-                compiler, family = self.compiler()
-                extra = ['-isystem', str(self.compat), '-Wno-everything'] if family == 'clang' else []
-                tag = f'mac-{compiler}'
-                compiled = cached_binary(source, tag, path / 'main')
-                for standard in ([] if compiled else CXX_STANDARDS):
-                    compiled = self._run(str(path), [str(compiler), f'-std={standard}', '-O2', '-pipe',
-                                                     *extra, str(path / 'main.cpp'), '-o', str(path / 'main')],
-                                         b'', 20, 1024, compile_source=True)
-                    if compiled.status == 'ok':
-                        store_binary(source, tag, path / 'main')
-                        break
-                if compiled.status != 'ok':
-                    return Run('compile_error', compiled.elapsed_ms, compiled.stdout, compiled.stderr)
-                command = [str(path / 'main')]
-                if macho_static_size(path / 'main') > memory_mib * 1024**2:
-                    return Run('runtime_error', compiled.elapsed_ms, b'',
-                               f'[harness] статические данные больше {memory_mib} МиБ'.encode())
-            return self._run(str(path), command, data, cpu_seconds, memory_mib,
-                             output_limit=output_limit)
+            command = self.prepare(directory, source, language, memory_mib)
+            if isinstance(command, Run):
+                return command
+            return self._run(directory, command, data, cpu_seconds, memory_mib, output_limit=output_limit)
 
     def _profile(self, work, compile_source):
         readable = {self.python_prefix, self.compat, work}
@@ -398,7 +409,7 @@ class MacSandbox:
                 status = 'wall_timeout'
             elif killed == 'memory' or (not compile_source and peak > memory):
                 # Linux enforces RLIMIT_AS: the allocation fails and the program crashes.
-                status = 'runtime_error'
+                status = 'memory_limit'
             else:
                 status = 'ok' if proc.returncode == 0 else 'runtime_error'
                 cpu_signals = (signal.SIGXCPU, signal.SIGPROF)
@@ -430,6 +441,8 @@ def mac_version():
         family = find_mac_compiler()[1]
     except Unavailable:
         family = 'nocxx'
+    if family == 'clang':
+        return 'macos-seatbelt-2+clang-compat2'
     return f'macos-seatbelt-2+{family}'
 
 

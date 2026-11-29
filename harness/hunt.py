@@ -123,9 +123,10 @@ class Cooldown:
 
 def review_agent(pair, args):
     try:
-        findings = provider.review(pair, False, args.timeout, 3072,
+        findings = provider.review(pair, False, min(args.timeout, 120), 2048,
                                    'Найди места, где решение может дать неверный ответ, упасть или работать слишком долго '
-                                   'на допустимых данных. Укажи только реальные проблемы.')
+                                   'на допустимых данных. Не больше трёх самых вероятных находок; explanation и fix — '
+                                   'по одному короткому предложению. Без рассуждений вне JSON.')
     except provider.ProviderError as error:
         return [], str(error)
     return [f for f in findings if isinstance(f, dict)][:6], ''
@@ -322,11 +323,10 @@ class Hunt:
         cap = max(1, math.ceil(self.args.workers / len(active)))
         # Fewest attempts first keeps the search breadth-first across pairs.
         for state in sorted(active, key=lambda s: (s.attempts + s.in_flight, s.pair.id)):
-            if not self.args.no_review and state.findings is None:
-                if not state.reviewing:
-                    state.reviewing = True
-                    return ('review', state)
-                continue
+            # The review runs alongside the first attempts instead of blocking the pair.
+            if not self.args.no_review and state.findings is None and not state.reviewing:
+                state.reviewing = True
+                return ('review', state)
             if state.in_flight >= cap or state.attempts + state.in_flight >= self.args.attempts:
                 continue
             custom = state.custom.pop(0) if state.custom else None
@@ -470,7 +470,7 @@ class Hunt:
                               f'Ответ: {result.get("client", "")[:200]}')
         elif result['status'] == 'client_error':
             self.console.line(f'ОТПРАВКА: клиент вернул ошибку — {result.get("client", "")[:300]}')
-        elif result.get('reason') != 'already_submitted':
+        elif result.get('reason') not in ('already_submitted', 'no_candidates'):
             self.console.line(f'ОТПРАВКА: {result}')
 
     # -- output

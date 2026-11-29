@@ -213,6 +213,16 @@ def confirm(pair, data, result, generator_source, args):
 
 # ---------------------------------------------------------------- one attempt
 
+def describe_input(data):
+    """Small inputs verbatim, large ones as their beginning plus size (for the do-not-repeat list)."""
+    if not data:
+        return ''
+    if len(data) <= SMALL_INPUT:
+        return data.decode('utf-8', errors='replace')
+    head = ' '.join(data[:80].decode('utf-8', errors='replace').split())
+    return f'{head} … ({len(data) // 1024} КБ)'
+
+
 def build_hint(state, strategy, custom):
     """Compact prompt: strategy, one fixed rule line, at most 5 tried inputs and 3 past ideas."""
     parts = [custom or strategy.prompt, 'Не повторяй примеры условия. Пиши кратко.']
@@ -244,7 +254,7 @@ def shown_hint(state, strategy, custom):
 
 def stress_run(pair, source, repeat, campaign, hypothesis):
     """Run one Qwen generator with `repeat` seeds; stop at the first discrepancy."""
-    last, variants = None, 0
+    last, variants, fresh = None, 0, 0
     for seed in range(repeat):
         try:
             data = run_generator(strategies.seeded(source, seed).encode())
@@ -254,12 +264,18 @@ def stress_run(pair, source, repeat, campaign, hypothesis):
             continue
         variants += 1
         result = check(pair, data, campaign, True, f'{hypothesis} [seed {seed}]')
+        fresh += not result.get('duplicate') and result['verdict'] != 'running'
         last = (data, result)
         if result['verdict'] == 'candidate' or result.get('infrastructure'):
             break
     if last is None:
         raise provider.ProviderError('Генератор не напечатал ни одного теста')
-    return last[0], last[1], variants
+    data, result = last
+    if result['verdict'] != 'candidate':
+        # Report the run as a whole: N tests, how many were new, none broke the solution.
+        result = {**result, 'duplicate': fresh == 0, 'verdict': 'match' if fresh else result['verdict'],
+                  'reason': f'новых тестов {fresh} из {variants}'}
+    return data, result, variants
 
 
 def attempt_job(state, strategy, custom, args, gate, campaign):
@@ -393,11 +409,12 @@ class Hunt:
             return
         with history.connect(self.campaign) as db:
             for key, state in states.items():
-                rows = db.execute('SELECT input FROM checks WHERE pair = ? AND length(input) <= ? '
-                                  'ORDER BY started DESC LIMIT 5', (key, SMALL_INPUT)).fetchall()
-                for (data,) in reversed(rows):
-                    state.log.append({'label': 'история', 'verdict': 'проверено', 'hypothesis': '',
-                                      'input': data.decode('utf-8', errors='replace')})
+                rows = db.execute('SELECT substr(input, 1, 400), length(input) FROM checks WHERE pair = ? '
+                                  'ORDER BY started DESC LIMIT 8', (key,)).fetchall()
+                for head, size in reversed(rows):
+                    text = describe_input(head) if size <= SMALL_INPUT else \
+                        f'{" ".join(head[:80].decode("utf-8", errors="replace").split())} … ({size // 1024} КБ)'
+                    state.log.append({'label': 'история', 'verdict': 'проверено', 'hypothesis': '', 'input': text})
 
     def recheck_pending(self, states):
         """Re-run unconfirmed live-Qwen candidates with today's validators and checkers."""
@@ -567,10 +584,9 @@ class Hunt:
         self.stats[outcome.verdict] += 1
         strategy = outcome.strategy
         self.by_strategy[strategy.label] += 1
-        small = outcome.data if 0 < len(outcome.data) <= SMALL_INPUT else b''
         state.log.append({'label': strategy.label, 'verdict': outcome.verdict,
                           'hypothesis': outcome.hypothesis or outcome.reason,
-                          'input': small.decode('utf-8', errors='replace') if small else ''})
+                          'input': describe_input(outcome.data)})
         self.write_log(state, outcome)
         if outcome.fatal:
             raise Fatal(outcome.fatal)

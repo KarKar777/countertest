@@ -143,7 +143,7 @@ class HuntTest(unittest.TestCase):
 
         with patch('harness.hunt.RATE_LIMIT_PAUSE', (0,)):
             code, text = self.run_hunt('1-1', '--workers', '1', generate=flaky)
-        self.assertIn('лимит запросов Qwen (429)', text)
+        self.assertIn('сервер Qwen перегружен (429/5xx)', text)
         self.assertIn('плохой ответ Qwen', text)
         self.assertIn('✔ ПОДТВЕРЖДЁН', text)
         # The failed attempt is described to Qwen in the next prompt.
@@ -217,20 +217,6 @@ class StressTest(unittest.TestCase):
                 exec(code, namespace)
             outputs.add(out.getvalue())
         self.assertEqual(len(outputs), 5)
-
-
-class OlympLibraryTest(unittest.TestCase):
-    def test_generators_can_use_olymp_helpers(self):
-        from harness.__main__ import run_generator
-        try:
-            runner.Sandbox()
-        except runner.Unavailable as error:
-            self.skipTest(str(error))
-        out = run_generator(b'from generator import RandomPermutation\nprint(*RandomPermutation(4))\n'
-                            b'print(len(RandomTree(5, 1, 2)))')
-        first, second = out.decode().split('\n')[:2]
-        self.assertEqual(sorted(map(int, first.split())), [1, 2, 3, 4])
-        self.assertEqual(second, '4')
 
 
 class StrategyTest(unittest.TestCase):

@@ -54,10 +54,10 @@ POOL = (
     Strategy('dup-order', 'WA', 'дубли+порядок', 'Равные значения в разных позициях: выбор среди равных и устойчивость.' + S),
     # Stress: one generator, many seeds.
     Strategy('stress', 'WA', 'стресс', 'Генератор случайных маленьких тестов (размеры до 8, значения до 10).' + STRESS,
-             'generator', 3.0, repeat=40),
+             'generator', 5.0, repeat=40),
     Strategy('stress-edge', 'WA', 'стресс границ',
              'Генератор случайных маленьких тестов со значениями у границ диапазонов и повторами.' + STRESS,
-             'generator', 2.0, repeat=40),
+             'generator', 3.0, repeat=40),
     # Wrong answer, large inputs.
     Strategy('overflow', 'WA', 'переполнение', 'Суммы или произведения выходят за int32 в решении.' + L, 'generator', 1.5),
     Strategy('precision', 'WA', 'точность', 'Вещественные вычисления: погрешность или eps меняют ответ.' + L, 'generator', 0.7),
@@ -89,23 +89,26 @@ KINDS = ('WA', 'TL', 'RE', 'ML')
 
 
 def weights_for(pair, findings, focus=None):
-    """Kind weights: base split, nudged by the solution language and by --focus."""
-    # Tuned on the first 56 live attempts: small WA inputs rarely broke anything, TL/RE did.
-    kind = {'WA': 0.8, 'TL': 0.65, 'RE': 0.55, 'ML': 0.4}
+    """Share of each failure kind (the kind is drawn first, then a strategy inside it).
+
+    Measured on 284 live attempts: WA got 80% of the picks but produced no accepted hack,
+    TL produced all three (3-4, 4-4, 5-5). Weighting each strategy separately let the 17
+    WA strategies outvote the 3 TL ones, so the kind is now chosen on its own.
+    """
+    kind = {'WA': 0.33, 'TL': 0.35, 'RE': 0.22, 'ML': 0.10}
     if pair.language == 'py':
-        kind['TL'] += 0.15          # Python solutions often lose on time first
+        kind['TL'] += 0.10          # Python solutions often lose on time first
     if re.search(rb'\b[0-9]{4,}\b', pair.candidate) and not re.search(rb'\b[0-9]{4,}\b', pair.reference):
-        kind['RE'] += 0.2           # hard-coded sizes only in the solution
+        kind['RE'] += 0.10          # hard-coded sizes only in the solution
     if findings:
-        kind['WA'] += 0.2
+        kind['WA'] += 0.10          # the reviewer's findings are WA strategies
     if focus:
-        for name in kind:
-            kind[name] = 3.0 if name == focus else 0.3
+        kind = {name: (0.85 if name == focus else 0.05) for name in kind}
     return kind
 
 
 def choose(pair, rng, findings=(), recent=(), focus=None):
-    """Weighted random strategy; avoids the last few keys used for this pair."""
+    """Draw a kind by its share, then a strategy of that kind; skip the last three keys."""
     kinds = weights_for(pair, findings, focus)
     options = list(POOL) + ([REVIEW] if findings else [])
     blocked = set(recent[-3:])
@@ -114,9 +117,11 @@ def choose(pair, rng, findings=(), recent=(), focus=None):
         tried = {s.kind for s in (*POOL, REVIEW) if s.key in recent}
         unexplored = [s for s in pool if s.kind not in tried]
         if unexplored:
-            pool = unexplored
-    totals = [kinds[s.kind] * s.weight for s in pool]
-    return rng.choices(pool, weights=totals, k=1)[0]
+            pool = unexplored           # every kind gets one try before the shares apply
+    present = sorted({s.kind for s in pool})
+    kind = rng.choices(present, weights=[kinds.get(k, 0.05) for k in present], k=1)[0]
+    members = [s for s in pool if s.kind == kind]
+    return rng.choices(members, weights=[s.weight for s in members], k=1)[0]
 
 
 SEED_CALL = re.compile(r'^(\s*)(?:random\.)?seed\s*\(.*\)\s*$', re.M)

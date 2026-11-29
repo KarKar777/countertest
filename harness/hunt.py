@@ -364,7 +364,7 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
         if verdict == 'provider_error' and 'генератор' in text.lower():
             verdict = 'generator_error'
         history.provider_event(campaign, {**event, 'verdict': 'provider_error', 'attempt_verdict': verdict, 'reason': text})
-        if text.startswith('HTTP 429'):
+        if text.startswith(('HTTP 429', 'HTTP 502', 'HTTP 503', 'HTTP 504')):   # overloaded server: wait, retry
             pause, limit = gate.hit()
             return Outcome('rate_limited', pair.id, strategy,
                            reason=f'пауза {pause} с, одновременных запросов теперь {limit}')
@@ -643,7 +643,7 @@ class Hunt:
                            reason='из кэша')
         with self.gate:
             findings, error = review_agent(state.pair, self.args)
-        if error.startswith('HTTP 429'):
+        if error.startswith(('HTTP 429', 'HTTP 502', 'HTTP 503', 'HTTP 504')):
             self.gate.hit()
             return Outcome('review', state.pair.id, findings=None, reason=error)
         self.gate.ok()
@@ -677,7 +677,7 @@ class Hunt:
             if job[2] == strategies.REVIEW:
                 state.review_hints.insert(0, job[3])
             self.stats['rate_limited'] += 1
-            self.console.line(f'{state.pair.id:<5} лимит запросов Qwen (429), {outcome.reason}; попытка повторится')
+            self.console.line(f'{state.pair.id:<5} сервер Qwen перегружен (429/5xx), {outcome.reason}; попытка повторится')
             return
         state.attempts += 1
         self.stats['attempts'] += 1

@@ -135,7 +135,7 @@ def parse_completion(raw, response_format='input'):
         plain_fence = response_format == 'plain' and opening.lower() in ('```text', '```plain')
         if not (FENCE_OPEN.fullmatch(opening) or plain_fence) or not separator or closing.strip() != '```':
             raise error('сообщение', 'ожидался один завершённый блок ответа')
-        body = payload
+        body = payload.removesuffix('\r')
 
     if response_format == 'plain':
         if body.lstrip().startswith('{'):
@@ -144,14 +144,13 @@ def parse_completion(raw, response_format='input'):
             r'((?:(?:HYPOTHESIS|REFERENCE|SOLUTION):[^\r\n]*\r?\n)*)'
             r'BEGIN_INPUT\r?\n(.*?)\r?\nEND_INPUT', body, re.DOTALL)
         if not parsed:
-            lines = body.replace('\r\n', '\n').split('\n')
-            if lines.count('BEGIN_INPUT') == lines.count('END_INPUT') == 1 and lines[-1] == 'END_INPUT':
-                start = lines.index('BEGIN_INPUT')
-                if start < len(lines) - 2:
-                    try:
-                        return '\n'.join(lines[start+1:-1]).encode(), ' '.join(lines[:start])[:500]
-                    except UnicodeError:
-                        pass
+            markers = re.findall(r'^(BEGIN_INPUT|END_INPUT)\r?$', body, re.MULTILINE)
+            block = re.search(r'^BEGIN_INPUT\r?\n(.*?)\r?\nEND_INPUT\Z', body, re.MULTILINE | re.DOTALL)
+            if markers == ['BEGIN_INPUT', 'END_INPUT'] and block:
+                try:
+                    return block[1].encode(), body[:block.start()].strip()[:500]
+                except UnicodeError:
+                    raise error('кандидат', 'поле не кодируется в UTF-8') from None
             raise error('кандидат', 'ожидался блок BEGIN_INPUT/END_INPUT')
         header, data = parsed.groups()
         if re.search(r'(?m)^(?:BEGIN_INPUT|END_INPUT)\r?$', data):

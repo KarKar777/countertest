@@ -105,7 +105,8 @@ def run_generator(source):
     except OSError:
         raise runner.Unavailable('Среда запуска генератора недоступна') from None
     if result.status != 'ok':
-        raise provider.ProviderError(f'Генератор завершился со статусом {result.status}')
+        tail = result.stderr.decode('utf-8', errors='replace').strip().splitlines()[-1:] or ['']
+        raise provider.ProviderError(f'Генератор завершился со статусом {result.status}: {tail[0][:200]}')
     if not result.stdout:
         raise provider.ProviderError('Генератор вернул пустой stdout')
     return result.stdout

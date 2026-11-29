@@ -1,9 +1,10 @@
 """Universal strategy pool for the Qwen counter-test hunt.
 
-Every strategy is task-independent: it names a property of the input and how to
-use it, never a concrete problem. A strategy has a kind (what failure it aims at)
-and a response format: small hand-computed inputs go as `input`, large or
-adversarial inputs as a Python `generator`.
+Every strategy is one short, task-independent sentence: a property of the input
+and how to use it. Short prompts keep Qwen's answers short, which is what makes a
+request fast. Small inputs are returned as `input`; large or adversarial ones as a
+Python `generator`. `stress` strategies ask for a random generator of small tests
+that the harness runs many times with different seeds (one request, dozens of tests).
 """
 from dataclasses import dataclass
 import random
@@ -18,6 +19,7 @@ class Strategy:
     prompt: str
     response_format: str = 'input'
     weight: float = 1.0
+    repeat: int = 1    # >1: run the generator with this many seeds
 
     @property
     def focus(self):
@@ -28,66 +30,60 @@ class Strategy:
         return f'{self.kind}·{self.title}'
 
 
-SMALL = ' Вход должен быть маленьким, чтобы правильный ответ можно было вычислить вручную; вычисли его в hypothesis.'
-LARGE = ' Используй максимально допустимые размеры там, где это помогает гипотезе.'
+S = ' Маленький вход, ответ посчитай вручную.'
+L = ' Максимальные размеры.'
+STRESS = (' Не вызывай random.seed: харнесс сам запустит генератор много раз с разными seed. '
+          'Каждый запуск печатает один полный допустимый тест.')
 
 POOL = (
-    # Wrong answer on small, hand-checkable inputs.
-    Strategy('min', 'WA', 'минимальный случай',
-             'Возьми минимальный допустимый случай: наименьшие размеры, нули, единицы, пустые части, если условие их допускает.' + SMALL),
-    Strategy('equal', 'WA', 'равные значения',
-             'Сделай много равных значений или ключей: проверь строгие и нестрогие сравнения и обработку дубликатов.' + SMALL),
-    Strategy('order', 'WA', 'порядок данных',
-             'Подай данные в отсортированном, обратном или «пилообразном» порядке и проверь, зависит ли ответ решения от порядка.' + SMALL),
-    Strategy('bounds-small', 'WA', 'граничные значения',
-             'Поставь значения на границы диапазонов из условия (минимум, максимум, отрицательные, ноль) в маленьком входе.' + SMALL),
-    Strategy('off-by-one', 'WA', 'ошибка на единицу',
-             'Найди в solution_source границы циклов, сравнения < против <=, обработку первого и последнего элемента и построй вход, где это важно.' + SMALL),
-    Strategy('degenerate', 'WA', 'вырожденная структура',
-             'Построй вырожденную структуру: один элемент, цепочка, звезда, все объекты совпадают по одной координате, всё на одной прямой.' + SMALL),
-    Strategy('multitest', 'WA', 'сброс между наборами',
-             'Если во входе несколько наборов или запросов, проверь, сбрасывает ли решение состояние между ними: поставь простой набор после сложного.' + SMALL),
-    Strategy('assumption', 'WA', 'скрытое допущение',
-             'Найди в решении допущение об устройстве входа (связность, уникальность, порядок, положительность) и проверь допустимый случай, где оно ложно.' + SMALL),
-    Strategy('diff', 'WA', 'сравнить код с эталоном',
-             'Сравни solution_source с reference_source по шагам: найди ветку или формулу, где они расходятся, и построй вход, который туда попадает.' + SMALL, weight=2.0),
-    Strategy('trace', 'WA', 'мысленный прогон',
-             'Придумай три разных крошечных входа, мысленно выполни оба кода на каждом и выбери тот, где ответы различаются.' + SMALL, weight=1.5),
-    Strategy('ties', 'WA', 'равенство на границе',
-             'Построй случай, где ответ определяется точным равенством: касание, равные расстояния, равные ключи, граница интервала включена или нет.' + SMALL),
-    Strategy('answer-extreme', 'WA', 'крайний ответ',
-             'Построй вход, где правильный ответ крайний: ноль, минус один или «невозможно», максимум или все элементы.' + SMALL),
-    # Wrong answer on big inputs (overflow, precision, structure at scale).
-    Strategy('overflow', 'WA', 'переполнение', 'Подбери данные, на которых суммы, произведения или счётчики в solution_source выходят '
-             'за 32-битный диапазон или теряют точность, а эталон считает верно.' + LARGE, 'generator', 1.5),
-    Strategy('precision', 'WA', 'точность', 'Если есть вещественные вычисления или деления, подбери данные, где погрешность или '
-             'сравнение с eps в solution_source даёт другой ответ.' + LARGE, 'generator', 0.7),
-    Strategy('random-max', 'WA', 'большой случайный', 'Сгенерируй большой случайный вход с фиксированным seed и структурой, '
-             'которая нарушает допущения решения (много равных, отсортированные куски, крайние значения).', 'generator'),
-    # Time limit: worst case for the solution, while the reference stays fast.
-    Strategy('worst-case', 'TL', 'худший случай', 'Оцени по коду сложность solution_source, найди квадратичную, экспоненциальную '
-             'или повторную работу и построй максимальный вход, где она проявляется сильнее всего.' + LARGE, 'generator', 2.0),
-    Strategy('adversarial', 'TL', 'неудобная структура', 'Построй структуру, на которой решение работает дольше всего: '
-             'длинная цепочка, звезда, все значения равны, отсортированный порядок, много одинаковых запросов.' + LARGE, 'generator', 1.5),
-    Strategy('io-heavy', 'TL', 'объём ввода-вывода', 'Сделай вход и ответ максимального объёма: медленное чтение, '
-             'конкатенация строк или вывод по одному числу могут не уложиться в лимит.' + LARGE, 'generator', 0.7),
-    # Runtime error: bounds, recursion depth, empty containers.
-    Strategy('array-bounds', 'RE', 'размер массива', 'Сверь размеры массивов и констант в solution_source с ограничениями условия '
-             '(например, 10002 вместо 100002) и индексы вида -1 или n; построй вход на максимальных значениях, '
-             'где произойдёт выход за границы.' + LARGE, 'generator', 2.0),
-    Strategy('recursion', 'RE', 'глубокая рекурсия', 'Если в решении есть рекурсия, построй структуру максимальной глубины '
-             '(цепочка, вырожденное дерево): у Python предел около 1000 вызовов, у C++ ограничен стек.' + LARGE, 'generator', 1.5),
-    Strategy('empty', 'RE', 'пустые данные', 'Проверь пустые или минимальные части входа, если условие их допускает: n=0, пустая строка, '
-             'один элемент; решение может обратиться к пустому контейнеру или делить на ноль.' + SMALL, 'input'),
+    # Wrong answer, small inputs.
+    Strategy('min', 'WA', 'минимум', 'Минимальный допустимый случай: наименьшие размеры, нули, единицы.' + S),
+    Strategy('equal', 'WA', 'равные', 'Много равных значений или ключей: строгие и нестрогие сравнения.' + S),
+    Strategy('order', 'WA', 'порядок', 'Отсортированный, обратный или пилообразный порядок данных.' + S),
+    Strategy('bounds', 'WA', 'границы', 'Значения на границах диапазонов: минимум, максимум, ноль, отрицательные.' + S),
+    Strategy('off-by-one', 'WA', '±1', 'Ошибка на единицу: границы циклов, < против <=, первый и последний элемент.' + S),
+    Strategy('degenerate', 'WA', 'вырожденный', 'Вырожденная структура: один элемент, цепочка, звезда, всё на одной прямой.' + S),
+    Strategy('multitest', 'WA', 'мультитест', 'Несколько наборов подряд: решение может не сбрасывать состояние.' + S),
+    Strategy('assumption', 'WA', 'допущение', 'Допустимый случай, ломающий допущение решения о входе.' + S),
+    Strategy('diff', 'WA', 'код vs эталон', 'Найди ветку, где код решения расходится с эталоном, и попади в неё.' + S, weight=2.0),
+    Strategy('trace', 'WA', 'прогон', 'Мысленно прогони оба кода на трёх крошечных входах и верни тот, где ответы разные.' + S, weight=1.5),
+    Strategy('ties', 'WA', 'равенство', 'Ответ решается точным равенством: касание, равные расстояния, граница включена или нет.' + S),
+    Strategy('extreme-answer', 'WA', 'крайний ответ', 'Правильный ответ крайний: 0, -1, «невозможно», максимум.' + S),
+    Strategy('two', 'WA', 'два-три объекта', 'Ровно два или три объекта в самой неудобной конфигурации.' + S),
+    Strategy('signs', 'WA', 'знаки', 'Смесь отрицательных, нулевых и положительных значений, если разрешено.' + S),
+    Strategy('dup-order', 'WA', 'дубли+порядок', 'Равные значения в разных позициях: выбор среди равных и устойчивость.' + S),
+    # Stress: one generator, many seeds.
+    Strategy('stress', 'WA', 'стресс', 'Генератор случайных маленьких тестов (размеры до 8, значения до 10).' + STRESS,
+             'generator', 3.0, repeat=40),
+    Strategy('stress-edge', 'WA', 'стресс границ',
+             'Генератор случайных маленьких тестов со значениями у границ диапазонов и повторами.' + STRESS,
+             'generator', 2.0, repeat=40),
+    # Wrong answer, large inputs.
+    Strategy('overflow', 'WA', 'переполнение', 'Суммы или произведения выходят за int32 в решении.' + L, 'generator', 1.5),
+    Strategy('precision', 'WA', 'точность', 'Вещественные вычисления: погрешность или eps меняют ответ.' + L, 'generator', 0.7),
+    Strategy('random-max', 'WA', 'большой случайный', 'Большой случайный вход с повторами и крайними значениями.', 'generator'),
+    # Time limit.
+    Strategy('worst-case', 'TL', 'худший случай', 'Найди квадратичную или повторную работу решения и построй худший вход.' + L,
+             'generator', 2.0),
+    Strategy('adversarial', 'TL', 'неудобная структура',
+             'Цепочка, звезда, все равны или отсортировано — где решение работает дольше всего.' + L, 'generator', 1.5),
+    Strategy('many-queries', 'TL', 'много запросов', 'Максимум запросов или наборов, каждый заставляет решение работать заново.' + L,
+             'generator'),
+    Strategy('io-heavy', 'TL', 'ввод-вывод', 'Максимальный объём ввода и вывода.' + L, 'generator', 0.6),
+    # Runtime error.
+    Strategy('array-bounds', 'RE', 'размер массива', 'Массивы или константы решения меньше ограничений — выйди за них.' + L,
+             'generator', 2.0),
+    Strategy('recursion', 'RE', 'рекурсия', 'Рекурсия максимальной глубины: цепочка (Python ~1000 вызовов, стек C++).' + L,
+             'generator', 1.5),
+    Strategy('index-edge', 'RE', 'индекс -1/n', 'Обращение к индексу -1 или n на крайнем элементе.' + S),
+    Strategy('empty', 'RE', 'пусто', 'Пустые части или n=0/1, если разрешено: пустой контейнер, деление на ноль.' + S),
     Strategy('memory-profile', 'ML', 'профиль памяти',
              'Построй репрезентативный допустимый набор для проверки пространственной сложности. '
              'Сохрани воспроизводимость и ограничения условия, оцени ожидаемый правильный ответ.',
              'generator'),
 )
 
-REVIEW = Strategy('review', 'WA', 'находка ревьюера',
-                  'Ревьюер отметил подозрительное место в solution_source (см. ниже). Построй допустимый вход, '
-                  'который проходит через это место и даёт ответ, отличный от эталона.' + SMALL, weight=3.0)
+REVIEW = Strategy('review', 'WA', 'находка ревьюера', 'Построй вход, проходящий через строку из находки ревьюера.' + S, weight=3.0)
 
 KINDS = ('WA', 'TL', 'RE', 'ML')
 
@@ -123,8 +119,17 @@ def choose(pair, rng, findings=(), recent=(), focus=None):
     return rng.choices(pool, weights=totals, k=1)[0]
 
 
+SEED_CALL = re.compile(r'^(\s*)(?:random\.)?seed\s*\(.*\)\s*$', re.M)
+
+
+def seeded(source, seed):
+    """Generator source for one stress run: our seed first, Qwen's own seed calls disabled."""
+    body = SEED_CALL.sub(r'\1pass', source)
+    return f'import random as _harness_random\n_harness_random.seed({seed})\n{body}'
+
+
 def describe_pool():
-    return '\n'.join(f'  {s.label:<28} {s.response_format:<9} вес {s.weight}' for s in (*POOL, REVIEW))
+    return '\n'.join(f'  {s.label:<26} {s.response_format:<9} вес {s.weight:<4} {s.prompt}' for s in (*POOL, REVIEW))
 
 
 def new_rng(seed=None):

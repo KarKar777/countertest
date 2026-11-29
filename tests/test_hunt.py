@@ -120,6 +120,11 @@ class HuntTest(unittest.TestCase):
                                                '--workers', '1')
                 self.assertIn(expected, text)
 
+    def test_task_number_selects_all_its_pairs(self):
+        code, text = self.run_hunt('1', '--attempts', '1')
+        self.assertIn('Ищу: 1-1', text)
+        self.assertNotIn('2-1', text.split('Ищу:')[1].splitlines()[0])
+
     def test_agent_rejection_keeps_searching(self):
         code, text = self.run_hunt('1-1', ask=lambda *a, **k: {'valid': False, 'reason': 'n вне диапазона'})
         self.assertIn('✘ отклонён: Агент-валидатор: n вне диапазона', text)
@@ -142,7 +147,7 @@ class HuntTest(unittest.TestCase):
         self.assertIn('плохой ответ Qwen', text)
         self.assertIn('✔ ПОДТВЕРЖДЁН', text)
         # The failed attempt is described to Qwen in the next prompt.
-        self.assertIn('Предыдущие попытки', calls[-1])
+        self.assertIn('Не сработало', calls[-1])
 
     def test_fatal_auth_error_stops(self):
         def denied(*a, **k):
@@ -167,6 +172,20 @@ class GateTest(unittest.TestCase):
         with gate:
             self.assertEqual(gate.active, 1)
         self.assertEqual(gate.active, 0)
+
+
+class StressTest(unittest.TestCase):
+    def test_seeded_replaces_qwen_seed_and_varies_output(self):
+        source = 'import random\nrandom.seed(42)\nprint(random.randint(1, 10**9))\n'
+        outputs = set()
+        for seed in range(5):
+            code = strategies.seeded(source, seed)
+            self.assertNotIn('random.seed(42)', code)
+            namespace = {}
+            with redirect_stdout(io.StringIO()) as out:
+                exec(code, namespace)
+            outputs.add(out.getvalue())
+        self.assertEqual(len(outputs), 5)
 
 
 class StrategyTest(unittest.TestCase):

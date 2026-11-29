@@ -147,21 +147,34 @@ def parse_blocks(data):
     return w, length, blocks
 
 
+def sweep_work(blocks, axis):
+    """How many pairwise comparisons a sweep along `axis` would need (O(n log n))."""
+    import heapq
+    ends, work = [], 0
+    for low, high in sorted((b[axis], b[axis + 3]) for b in blocks):
+        while ends and ends[0] <= low:
+            heapq.heappop(ends)
+        work += len(ends)
+        heapq.heappush(ends, high)
+    return work
+
+
 @checked
 def construction(data):
     _, _, blocks = parse_blocks(data)
-    # Sweep along x; compare each block with the blocks whose x-range is still open.
-    order = sorted(range(len(blocks)), key=lambda i: blocks[i][0])
-    active, work = [], 0
+    # Sweep along the axis with the fewest overlapping intervals (stacked slabs: z, rows: x...).
+    axis = min((0, 1, 2), key=lambda a: sweep_work(blocks, a))
+    if sweep_work(blocks, axis) > OVERLAP_BUDGET:
+        return ReviewRequired('Слишком много пересечений по всем осям, непересечение блоков не проверено полностью')
+    others = [a for a in (0, 1, 2) if a != axis]
+    order = sorted(range(len(blocks)), key=lambda i: blocks[i][axis])
+    active = []
     for i in order:
-        x1, y1, z1, x2, y2, z2 = blocks[i]
-        active = [j for j in active if blocks[j][3] > x1]
-        work += len(active)
-        if work > OVERLAP_BUDGET:
-            return ReviewRequired('Слишком много пересечений по x, непересечение блоков не проверено полностью')
+        box = blocks[i]
+        active = [j for j in active if blocks[j][axis + 3] > box[axis]]
         for j in active:
-            _, b1, c1, _, b2, c2 = blocks[j]
-            if y1 < b2 and b1 < y2 and z1 < c2 and c1 < z2:
+            other = blocks[j]
+            if all(box[a] < other[a + 3] and other[a] < box[a + 3] for a in others):
                 raise Invalid(f'Блоки {j + 1} и {i + 1} пересекаются')
         active.append(i)
     return None

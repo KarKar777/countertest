@@ -37,6 +37,10 @@ L = ' Максимальные размеры.'
 STRESS = (' Используй модуль random без seed (random.randint, random.choice); харнесс запустит генератор '
           'много раз с разными seed, и каждый запуск должен печатать другой полный допустимый тест.')
 
+PACK = ('Если формат допускает несколько наборов, упакуй в один вход максимум случайных маленьких наборов '
+        '(размеры 1–8, значения из маленького диапазона) в пределах ограничений на их число и сумму размеров; '
+        'иначе — один маленький случайный набор.')
+
 POOL = (
     # Wrong answer, small inputs.
     Strategy('min', 'WA', 'минимум', 'Минимальный допустимый случай: наименьшие размеры, нули, единицы.' + S),
@@ -73,6 +77,8 @@ POOL = (
              'generator', 1.5),
     Strategy('index-edge', 'RE', 'индекс -1/n', 'Обращение к индексу -1 или n на крайнем элементе.' + S),
     Strategy('empty', 'RE', 'пусто', 'Пустые части или n=0/1, если разрешено: пустой контейнер, деление на ноль.' + S),
+    # Many random small cases packed into one input (multitest formats): thousands of checks per request.
+    Strategy('pack', 'WA', 'пакет мультитеста', PACK + ' Используй модуль random.', 'generator', 4.0),
     Strategy('memory-profile', 'ML', 'профиль памяти',
              'Построй репрезентативный допустимый набор для проверки пространственной сложности. '
              'Сохрани воспроизводимость и ограничения условия, оцени ожидаемый правильный ответ.',
@@ -81,7 +87,7 @@ POOL = (
 
 def sampling(count):
     return Strategy('sampling', 'WA', 'начальный стресс',
-                    'Сгенерируй разнообразные малые входы по условию.' + STRESS,
+                    'Сгенерируй разнообразные малые входы по условию. ' + PACK + STRESS,
                     'generator', repeat=count)
 
 
@@ -118,8 +124,15 @@ def weights_for(pair, findings, focus=None):
     return kind
 
 
+PACK_SHARE = 0.2   # one pack request checks thousands of small cases, so it gets a share of its own
+
+
 def choose(pair, rng, findings=(), recent=(), focus=None):
-    """Pick a single-input strategy after the initial random sampling stage."""
+    """Pick a strategy after the initial random sampling stage (pack has a fixed share)."""
+    pack = [s for s in POOL if s.key == 'pack']
+    explored = {s.kind for s in (*POOL, REVIEW) if s.key in recent} >= set(KINDS)
+    if pack and explored and focus in (None, 'WA') and recent[-1:] != ['pack'] and rng.random() < PACK_SHARE:
+        return pack[0]
     kinds = weights_for(pair, findings, focus)
     options = list(POOL) + ([REVIEW] if findings else [])
     blocked = set(recent[-3:])

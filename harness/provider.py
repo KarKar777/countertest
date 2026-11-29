@@ -222,6 +222,20 @@ def parse_completion(raw, response_format='input'):
     data, hypothesis = candidate.get(response_format), candidate.get('hypothesis')
     if response_format == 'input' and set(candidate) == {'input'} and isinstance(data, str) and data.strip():
         hypothesis = 'Qwen вернул вход без пояснения'
+    if response_format == 'generator' and isinstance(data, str) and data.strip() and (
+            list(candidate) != ['hypotheses', 'selected', 'hypothesis', 'generator']):
+        # Lenient path: a usable generator is run even if the bookkeeping fields are off.
+        options = candidate.get('hypotheses')
+        notes = [hypothesis] if isinstance(hypothesis, str) and hypothesis.strip() else []
+        if isinstance(options, list):
+            notes += [item for item in options if isinstance(item, str) and item.strip()]
+        elif isinstance(options, str) and options.strip():
+            notes.append(options)
+        text = ' | '.join(note.strip() for note in notes) or 'Qwen вернул генератор без пояснения'
+        try:
+            return data.encode('utf-8'), text
+        except UnicodeError:
+            raise error('генератор', 'исходник не кодируется в UTF-8') from None
     if not isinstance(data, str) or not isinstance(hypothesis, str) or not hypothesis.strip():
         raise error('кандидат', f'ожидались строки {response_format} и hypothesis с непустой гипотезой')
     if response_format == 'generator':

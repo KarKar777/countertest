@@ -173,9 +173,11 @@ class HuntTest(unittest.TestCase):
             return b'3', 'synthetic equality'
         with patch('harness.hunt.RATE_LIMIT_PAUSE', (0,)):
             self.run_hunt('2-1', '--workers', '1', '--wa-only', '--attempts', '2', generate=generate)
-        self.assertEqual(len(calls), 4)
+        # The second attempt repeats input "3", so one extra re-ask follows within that attempt.
+        self.assertEqual(len(calls), 5)
         self.assertIn('Сменить гипотезу', calls[1])
-        self.assertEqual(calls[1:], [calls[1]] * 3)
+        self.assertEqual(calls[1:4], [calls[1]] * 3)
+        self.assertIn('уже проверен', calls[4])
 
     def test_plan_first_changes_wa_request(self):
         calls = []
@@ -410,3 +412,26 @@ class StrategyTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class FeedbackTest(unittest.TestCase):
+    def test_timing_note_and_tl_hint(self):
+        note, ratio = hunt.timing_note({'solution': {'elapsed_ms': 710, 'status': 'ok'},
+                                        'reference': {'elapsed_ms': 280}})
+        self.assertIn('отношение 2.5×', note)
+        self.assertAlmostEqual(ratio, 711 / 281)
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / 'a.zip'
+            make_archive(archive)
+            state = hunt.PairState(Archive(archive).pair('1-1'))
+        state.best_timing = note + "; вход '5'"
+        tl = next(s for s in strategies.POOL if s.kind == 'TL')
+        wa = next(s for s in strategies.POOL if s.kind == 'WA')
+        self.assertIn('Самый медленный', hunt.build_hint(state, tl, None))
+        self.assertNotIn('Самый медленный', hunt.build_hint(state, wa, None))
+
+    def test_pack_strategy_is_single_input_and_mentions_multitest(self):
+        pack = next(s for s in strategies.POOL if s.key == 'pack')
+        self.assertEqual((pack.repeat, pack.response_format), (1, 'generator'))
+        self.assertIn('несколько наборов', pack.prompt)
+        self.assertIn('несколько наборов', strategies.sampling(10).prompt)

@@ -108,6 +108,8 @@ class PairState:
     review_hints: list = field(default_factory=list)
     candidates: int = 0
     note: str = ''
+    best_ratio: float = 0.0        # slowest solution/reference time ratio seen so far
+    best_timing: str = ''          # its timing note and input preview, for TL feedback
 
 
 @dataclass
@@ -277,6 +279,16 @@ def observed_match(pair, reference, solution, reason):
     return observed
 
 
+def timing_note(result):
+    """'решение 710 мс, эталон 280 мс (2.5×)' for a finished run, else ''."""
+    solution, reference = (result or {}).get('solution') or {}, (result or {}).get('reference') or {}
+    if solution.get('elapsed_ms') is None or reference.get('elapsed_ms') is None:
+        return '', 0.0
+    ratio = (solution['elapsed_ms'] + 1) / (reference['elapsed_ms'] + 1)
+    return (f'решение {solution["elapsed_ms"]} мс ({solution.get("status")}), '
+            f'эталон {reference["elapsed_ms"]} мс, отношение {ratio:.1f}×'), ratio
+
+
 def build_hint(state, strategy, custom):
     """A strategy and a bounded digest of actual outcomes from earlier attempts."""
     parts = [strategy.prompt]
@@ -296,6 +308,8 @@ def build_hint(state, strategy, custom):
             idea += f' Вход: {entry["input"]!r}.'
         if entry.get('observed'):
             idea += ' Фактические ответы: ' + entry['observed']
+        if entry.get('timing'):
+            idea += f' Время: {entry["timing"]}.'
         if entry['verdict'] == 'match':
             idea += ' Проверь, выполнилось ли условие расхождения.'
         elif entry['verdict'] == 'invalid_input':
@@ -303,6 +317,11 @@ def build_hint(state, strategy, custom):
         ideas.append(idea)
     if ideas:
         parts.append('Не сработало: ' + ' | '.join(ideas))
+    if strategy.kind in ('TL', 'ML') and state.best_timing:
+        # Hill-climb the worst case instead of starting from scratch every time.
+        parts.append(f'Самый медленный для решения вход пока: {state.best_timing}. Лимит '
+                     f'{state.pair.cpu_seconds:g} с. Измени структуру так, чтобы решение работало ещё дольше '
+                     'относительно эталона.')
     return ' '.join(parts)
 
 
@@ -452,6 +471,21 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
             if strategy.response_format == 'generator':
                 data = run_generator(data)
             result = check(pair, data, campaign, True, hypothesis, sandbox=state.prepared, event=event)
+            if result.get('duplicate') and not sampling:
+                # Ask once more within the same attempt instead of burning it on a repeat.
+                event['duplicate_retry'] = describe_input(data)[:200]
+                retry_hint = (hint + f' Вход {describe_input(data)[:200]!r} уже проверен и не сломал решение — '
+                              'дай принципиально другой вход.')
+                with gate:
+                    data, hypothesis = provider.generate(
+                        pair, False, args.timeout, max_tokens, retry_hint, event['response_format'],
+                        focus=strategy.focus, temperature=min(1.3, (args.temperature or 0.8) + 0.4))
+                gate.ok()
+                if strategy.response_format == 'generator':
+                    generator_source = data.decode('utf-8', errors='replace')
+                    event['generator'] = generator_source
+                    data = run_generator(data)
+                result = check(pair, data, campaign, True, hypothesis, sandbox=state.prepared, event=event)
     except GeneratorDeadline as error:
         history.provider_event(campaign, {**event, 'verdict': 'deadline', 'reason': str(error)})
         return Outcome('attempt', pair.id, strategy, 'deadline', str(error), seconds=time.monotonic() - started)
@@ -855,9 +889,13 @@ class Hunt:
         if (outcome.result or {}).get('verdict') == 'match' and outcome.result.get('reference'):
             observed = observed_match(state.pair, outcome.result['reference']['stdout'],
                                       outcome.result['solution']['stdout'], outcome.reason)
+        timing, ratio = timing_note(outcome.result)
+        if ratio > state.best_ratio and outcome.verdict in ('match', 'duplicate'):
+            state.best_ratio = ratio
+            state.best_timing = f'{timing}; вход {describe_input(outcome.data)[:160]!r}'
         state.log.append({'observed': observed, 'label': strategy.label, 'verdict': outcome.verdict,
                           'hypothesis': outcome.hypothesis, 'reason': outcome.reason,
-                          'input': describe_input(outcome.data)})
+                          'input': describe_input(outcome.data), 'timing': timing})
         self.write_log(state, outcome)
         if outcome.fatal:
             raise Fatal(outcome.fatal)

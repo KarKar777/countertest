@@ -93,10 +93,14 @@ class ProviderFormatTests(unittest.TestCase):
             parse_completion(completion(json.dumps(answer)))
         for content in [ANSWER, json.dumps({**answer, 'input': '2'}),
                         json.dumps({**answer, 'generator': ' '}),
-                        json.dumps({**answer, 'selected': 3}), json.dumps({**answer, 'hypotheses': []}),
-                        json.dumps({'generator': source, **answer})]:
+                        json.dumps({**answer, 'selected': 3}), json.dumps({**answer, 'hypotheses': []})]:
             with self.subTest(content=content), self.assertRaises(ProviderError):
                 parse_completion(completion(content), 'generator')
+        # A usable generator with fields out of order is run, its notes kept as the hypothesis.
+        self.assertEqual(parse_completion(completion(json.dumps({'generator': source, **answer})), 'generator'),
+                         (source.encode(), 'test | a | b'))
+        self.assertEqual(parse_completion(completion(json.dumps({'generator': source})), 'generator'),
+                         (source.encode(), 'Qwen вернул генератор без пояснения'))
 
     def test_integer_input_in_generator_field(self):
         for source, expected in [(b'0', b'0\n'), (b'0\n', b'0\n'), (b'-3\r\n', b'-3\r\n')]:

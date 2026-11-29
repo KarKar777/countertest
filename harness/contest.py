@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import time
 
@@ -73,6 +74,17 @@ def run_pair(pair, state, attempt):
         return 'error'
 
 
+def judged_hacked():
+    """Pairs the contest system already reports as HACKED (read-only client.py progress)."""
+    child = subprocess.run([sys.executable, str(PROJECT / 'client.py'), 'progress'], cwd=PROJECT,
+                           capture_output=True, text=True, timeout=60)
+    try:
+        results = json.loads(child.stdout)['results']
+    except (ValueError, KeyError, TypeError):
+        raise ValueError(f'client.py progress не вернул результаты: {child.stdout[-300:]}{child.stderr[-300:]}')
+    return {pair for pair, status in results.items() if status == 'HACKED'}
+
+
 def main():
     parser = argparse.ArgumentParser(description='Проверка решений из архива через Qwen ФКН')
     parser.add_argument('pair', help='ID пары из архива или all',
@@ -81,6 +93,8 @@ def main():
                         help='сразу отправлять подтверждённые контртесты через client.py')
     parser.add_argument('--submit-interval', type=float, default=60,
                         help='минимум секунд между отправками')
+    parser.add_argument('--skip-hacked', action='store_true',
+                        help='не искать пары, которые тест-система уже отметила HACKED (client.py progress)')
     args = parser.parse_args()
     state = PROJECT / 'campaign'
     archive = Archive(DATA / 'problems.zip')
@@ -117,9 +131,12 @@ def main():
                 pairs = [args.pair]
             incomplete = []
             pending = []
+            hacked = judged_hacked() if args.skip_hacked else set()
             for key in pairs:
                 pair = archive.pair(key)
-                if batch and saved_candidate(pair, state):
+                if key in hacked:
+                    print(f'{key}: тест-система уже засчитала взлом', flush=True)
+                elif batch and saved_candidate(pair, state):
                     print(f'{key}: контртест уже сохранён', flush=True)
                 else:
                     pending.append(pair)

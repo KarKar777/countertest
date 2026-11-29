@@ -21,6 +21,10 @@ class ProviderError(ValueError):
     pass
 
 
+class CompletionFormatError(ProviderError):
+    """The model returned content that cannot be used for this request."""
+
+
 class NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -68,11 +72,17 @@ def parse_completion(raw, response_format='input'):
     details = [f'байт={len(raw)}']
 
     def error(stage, cause):
-        return ProviderError(f"Ответ Qwen не разобран на этапе «{stage}» ({', '.join(details)}). Причина — {cause}.")
+        error_type = ProviderError if stage == 'ответ API' else CompletionFormatError
+        return error_type(f"Ответ Qwen не разобран на этапе «{stage}» ({', '.join(details)}). Причина — {cause}.")
 
     def read_json(value, stage):
         try:
-            return json.loads(value, object_pairs_hook=unique_object, parse_constant=reject_constant)
+            # Some models put literal line breaks inside a quoted stdin string.
+            multiline = stage == 'кандидат' and response_format == 'input'
+            if multiline and re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', value):
+                raise ValueError
+            return json.loads(value, strict=not multiline, object_pairs_hook=unique_object,
+                              parse_constant=reject_constant)
         except DuplicateKey:
             raise error(stage, 'повторяющийся ключ JSON') from None
         except json.JSONDecodeError as failure:
@@ -145,6 +155,8 @@ def parse_completion(raw, response_format='input'):
     if other_format in candidate:
         raise error('кандидат', f'поле {other_format} не ожидается в режиме {response_format}')
     data, hypothesis = candidate.get(response_format), candidate.get('hypothesis')
+    if response_format == 'input' and set(candidate) == {'input'} and isinstance(data, str) and data.strip():
+        hypothesis = 'Qwen вернул вход без пояснения'
     if not isinstance(data, str) or not isinstance(hypothesis, str) or not hypothesis.strip():
         raise error('кандидат', f'ожидались строки {response_format} и hypothesis с непустой гипотезой')
     if response_format == 'generator' and not data.strip():

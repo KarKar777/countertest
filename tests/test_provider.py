@@ -33,6 +33,10 @@ class ProviderFormatTests(unittest.TestCase):
                          expected)
         self.assertEqual(parse_completion(completion(ANSWER, reasoning_content=ALTERNATIVE)), expected)
 
+    def test_literal_line_breaks_in_fenced_input(self):
+        content = '```json\n{"input":"2\r\n3 4\n","hypothesis":"example"}\n```'
+        self.assertEqual(parse_completion(completion(content)), (b'2\r\n3 4\n', 'example'))
+
     def test_rejects_ambiguous_or_malformed_content(self):
         for content in [
             f'{ANSWER}\n{ALTERNATIVE}',

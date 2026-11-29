@@ -10,9 +10,10 @@ from .history import check_id, rejected_checks
 from .source import Archive
 
 
-def collect(archive_path, database):
+def collect(archive_path, database, reviews=None, *, review_candidate=None, rejections=None):
     archive = Archive(archive_path)
     candidates = {}
+    reviews = reviews or {}
     uri = database.resolve().as_uri() + '?mode=ro'
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute('BEGIN')
@@ -24,10 +25,12 @@ def collect(archive_path, database):
             WHERE json_extract(p.result, '$.verdict') = 'candidate'
             ORDER BY p.event_id
         """
+        seen = set()
         for event_json, identifier, pair, data, check_json in db.execute(query):
             event = json.loads(event_json)
-            if identifier in rejected or event.get('mock') is not False or not check_json:
+            if identifier in seen or identifier in rejected or event.get('mock') is not False or not check_json:
                 continue
+            seen.add(identifier)
             result = json.loads(check_json)
             if result.get('verdict') != 'candidate' or not result.get('settings'):
                 continue
@@ -55,8 +58,22 @@ def collect(archive_path, database):
                             'candidate_file': result.get('candidate'),
                             'hypothesis': event.get('hypothesis')},
             }
-            # Prefer an input verified by a validator, then the smallest reproduction.
-            rank = (result.get('input_status') != 'validated', len(data), identifier)
+            review = reviews.get(identifier)
+            if review and all(review.get(field) == item[field] for field in ('pair', 'sha256', 'origin')):
+                for field in ('confirmed', 'validity', 'failure'):
+                    if field in review:
+                        item[field] = review[field]
+            if review_candidate is not None and item['confirmed'] is not True:
+                decision = review_candidate(current, data, result)
+                if decision is not None:
+                    if not decision.confirmed:
+                        if rejections is not None:
+                            rejections[identifier] = (pair, decision.reason)
+                        continue
+                    item.update(confirmed=True, validity=decision.validity, failure=decision.reason)
+            # Keep an approved input ahead of fresh candidates for the same pair.
+            rank = (item['confirmed'] is not True, result.get('input_status') != 'validated',
+                    len(data), identifier)
             if pair not in candidates or rank < candidates[pair][0]:
                 candidates[pair] = (rank, item)
     pairs = sorted(candidates, key=lambda value: tuple(map(int, value.split('-'))))

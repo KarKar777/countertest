@@ -7,7 +7,7 @@ from . import radio, validators_a, validators_b
 from .validators_b import ReviewRequired
 
 
-VERSION = 'semantic-and-validity-3'
+VERSION = 'semantic-and-validity-4'
 VALIDATORS = {**validators_a.VALIDATORS, **validators_b.VALIDATORS, radio.STATEMENT: radio.validate}
 CHECKERS = {}
 # Judges see the input and both outputs and return (verdict, reason) themselves.

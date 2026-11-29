@@ -23,7 +23,7 @@ from time import monotonic
 
 
 OUTPUT_LIMIT = 1024 * 1024
-LINUX_VERSION = 'bwrap-seccomp-5'
+LINUX_VERSION = 'bwrap-seccomp-6'
 # C++17 first (as before); C++20 only if the source needs it, e.g. aggregate init with ().
 CXX_STANDARDS = ('c++17', 'c++20')
 PREFERRED_GCC = (13, 12, 11, 14)

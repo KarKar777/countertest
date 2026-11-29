@@ -16,7 +16,7 @@ EXAMPLES_3 = [
 
 class ValidatorsFinalTest(unittest.TestCase):
     def test_statement_examples_are_valid(self):
-        for validator, data in [(v.merge_sort, b'5\n1 5 2 4 3\n'), (v.merge_sort, b'0\n'),
+        for validator, data in [(v.merge_sort, b'5\n1 5 2 4 3\n'), (v.merge_sort, b'0\n\n'),
                                 (v.construction, b'1 10 10\n0 0 0 10 10 10\n'),
                                 (v.construction, b'2 10 10\n0 0 0 10 5 5\n0 5 5 10 10 10\n'),
                                 (v.segments, b'4\n5\n1 7 3 7 2\n3\n3 1 2\n5\n1 5 2 3 4\n4\n3 5 2 6\n')] + \
@@ -27,7 +27,7 @@ class ValidatorsFinalTest(unittest.TestCase):
     def test_invalid_inputs_are_rejected(self):
         cases = [
             (v.merge_sort, b'3\n1 2\n'), (v.merge_sort, b'2\n1 1000000001\n'), (v.merge_sort, b'2\n1\n2\n'),
-            (v.merge_sort, b'1000001\n'),
+            (v.merge_sort, b'1000001\n'), (v.merge_sort, b'0\n'),
             (v.red_black, b'2 1\n1 5 2 null B\n2 5 1 null B\n'),       # cycle / root as child
             (v.red_black, b'2 1\n1 5 null null B\n2 3 null null B\n'),  # not connected
             (v.red_black, b'1 1\n1 5 null null X\n'),

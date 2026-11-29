@@ -328,6 +328,7 @@ class Hunt:
         self.submitter = None
         self.submit_pending = False
         self.submissions = 0
+        self.watching = []             # [submission_id, {pair: check id}, next poll time]
         self.hacked_checked = 0.0
         self.log_path = self.campaign / 'hunt' / 'attempts.jsonl'
 
@@ -355,6 +356,8 @@ class Hunt:
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             self.console.line(f'Не удалось узнать прогресс в тест-системе ({error}); ищу по всем парам.')
             return
+        if force:
+            self.reconcile_sent(states, hacked)
         for key in hacked & set(states):
             if states[key].done not in ('hacked',):
                 if not force:
@@ -415,6 +418,7 @@ class Hunt:
                         job = futures.pop(future)
                         self.handle(states, job, future.result())
                     self.flush_submission()
+                    self.poll_verdicts(states)
                     if time.monotonic() - last_status >= STATUS_EVERY:
                         last_status = time.monotonic()
                         self.refresh_hacked(states)
@@ -516,12 +520,66 @@ class Hunt:
         self.submit_pending = False
         if result['status'] == 'submitted':
             self.submissions += 1
-            self.console.line(f'ОТПРАВКА: {len(result["pairs"])} пар ({", ".join(result["pairs"])}) → принято. '
-                              f'Ответ: {result.get("client", "")[:200]}')
+            self.console.line(f'ОТПРАВКА: {len(result["pairs"])} пар ({", ".join(result["pairs"])}) → принято, '
+                              f'жду вердикт джаджа ({result.get("submission_id") or "без id"})')
+            if result.get('submission_id'):
+                self.watching.append([result['submission_id'], result['ids'], time.monotonic() + 3])
         elif result['status'] == 'client_error':
             self.console.line(f'ОТПРАВКА: клиент вернул ошибку — {result.get("client", "")[:300]}')
         elif result.get('reason') not in ('already_submitted', 'no_candidates'):
             self.console.line(f'ОТПРАВКА: {result}')
+
+    def poll_verdicts(self, states):
+        """Read the judge's verdict for sent ZIPs: HACKED closes a pair, anything else reopens it."""
+        for entry in list(self.watching):
+            submission_id, ids, due = entry
+            if time.monotonic() < due:
+                continue
+            try:
+                child = subprocess.run([sys.executable, str(PROJECT / 'client.py'), 'status', submission_id],
+                                       cwd=PROJECT, capture_output=True, text=True, timeout=60)
+                answer = json.loads(child.stdout)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                entry[2] = time.monotonic() + 10
+                continue
+            if answer.get('state') != 'DONE':
+                entry[2] = time.monotonic() + 3
+                continue
+            self.watching.remove(entry)
+            for pair, verdicts in (answer.get('results') or {}).items():
+                verdicts = verdicts if isinstance(verdicts, list) else [verdicts]
+                state = states.get(pair)
+                if 'HACKED' in verdicts:
+                    self.console.line(f'{pair:<5} ДЖАДЖ: HACKED ✔ — взлом засчитан')
+                    if state:
+                        state.done, state.note = 'hacked', 'тест-система: HACKED (наш вход)'
+                    continue
+                reason = f'тест-система: {", ".join(map(str, verdicts)) or "нет вердикта"}'
+                if pair in ids:
+                    history.reject(self.campaign, ids[pair], reason)
+                self.console.line(f'{pair:<5} ДЖАДЖ: {reason} — вход отклонён, пара снова в поиске')
+                if state and state.done in ('found', ''):
+                    state.done, state.note = '', reason
+                    state.log.append({'label': 'джадж', 'verdict': 'не засчитан', 'input': '',
+                                      'hypothesis': f'предыдущий найденный вход не засчитан тест-системой ({reason}); '
+                                                    'вероятно, он недопустим или ломает решение только локально'})
+
+    def reconcile_sent(self, states, hacked):
+        """Inputs we sent earlier for pairs the judge still does not count as hacked are rejected."""
+        if not self.submitter and not self.args.submit:
+            return
+        database = self.campaign / 'submissions' / 'submissions.sqlite3'
+        if not database.is_file():
+            return
+        import sqlite3
+        with sqlite3.connect(database) as db:
+            sent = {tuple(item) for row in db.execute("SELECT checks FROM submissions WHERE status='submitted'")
+                    for item in json.loads(row[0])}
+        for pair, identifier in sent:
+            state = states.get(pair)
+            if state and pair not in hacked and state.done == 'found':
+                history.reject(self.campaign, identifier, 'тест-система не засчитала отправленный вход')
+                state.done, state.note = '', 'прошлый отправленный вход не засчитан, ищу заново'
 
     # -- output
     def print_plan(self, states):
@@ -573,6 +631,10 @@ class Hunt:
 
     def finish(self, states):
         self.flush_submission(wait=bool(self.submitter))
+        stop = time.monotonic() + 60
+        while self.watching and time.monotonic() < stop:
+            self.poll_verdicts(states)
+            time.sleep(2)
         self.console.line('═' * 72)
         self.console.line(f'Итог за {self.console.elapsed() / 60:.1f} мин: попыток {self.stats["attempts"]}, '
                           f'расхождений {self.stats["candidate"]}, совпадений {self.stats["match"]}, '

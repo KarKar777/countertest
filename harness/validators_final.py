@@ -69,8 +69,13 @@ def merge_sort(data):
     n = first.integer(0, 10**6, 'N')
     first.end()
     if n == 0:
-        if len(lines) > 2 or (len(lines) == 2 and lines[1].strip()):
-            raise Invalid('При N = 0 вторая строка должна быть пустой или отсутствовать')
+        # The statement still has a second (empty) line; a solution calling input() twice needs it.
+        raw = data.replace(b'\r\n', b'\n')
+        parts = raw[:-1].split(b'\n') if raw.endswith(b'\n') else raw.split(b'\n')
+        if len(parts) < 2:
+            raise Invalid('При N = 0 нужна вторая (пустая) строка: в условии массив всегда на второй строке')
+        if any(part.strip() for part in parts[1:]):
+            raise Invalid('При N = 0 вторая строка должна быть пустой')
         return None
     if len(lines) != 2:
         raise Invalid('Ожидались ровно две строки: N и массив')

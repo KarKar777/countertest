@@ -150,7 +150,13 @@ class Submitter:
         with closing(self._db()) as db, db:
             db.execute('INSERT INTO submissions(time, zip_sha256, checks, status, detail) VALUES (?,?,?,?,?)',
                        (time.time(), zip_sha, checks, status, detail))
-        return {'status': status, 'zip': str(archive), 'pairs': pairs, 'bytes': size, 'client': detail[-500:]}
+        submission_id = ''
+        try:
+            submission_id = json.loads(child.stdout).get('submission_id', '') if status == 'submitted' else ''
+        except (ValueError, AttributeError, NameError):
+            pass
+        return {'status': status, 'zip': str(archive), 'pairs': pairs, 'bytes': size, 'client': detail[-500:],
+                'ids': {e['pair']: e['id'] for e in entries}, 'submission_id': submission_id}
 
 
 def add_arguments(parser, prefix=''):

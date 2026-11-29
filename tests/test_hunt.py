@@ -77,6 +77,24 @@ class HuntTest(unittest.TestCase):
         self.assertIn('1-1   пропуск — подтверждённый контртест уже есть', text)
         self.assertIn('ОТПРАВКА: 1 пар (1-1) → принято', text)
 
+    def test_judge_verdict_reopens_or_closes_pair(self):
+        for verdict, expected in (('NOT_HACKED', 'вход отклонён, пара снова в поиске'),
+                                  ('HACKED', 'ДЖАДЖ: HACKED ✔')):
+            with self.subTest(verdict=verdict):
+                self.client.write_text(
+                    'import json, sys\n'
+                    'if sys.argv[1] == "submit":\n'
+                    '    print(json.dumps({"submission_id": "s1", "state": "PENDING"}))\n'
+                    'else:\n'
+                    f'    print(json.dumps({{"state": "DONE", "results": {{"1-1": ["{verdict}"]}}}}))\n')
+                for path in (self.root / 'campaign').glob('**/*'):
+                    if path.is_file():
+                        path.unlink()
+                with patch('harness.hunt.time.sleep'):
+                    code, text = self.run_hunt('1-1', '--submit', '--submit-interval', '0', '--attempts', '2',
+                                               '--workers', '1')
+                self.assertIn(expected, text)
+
     def test_agent_rejection_keeps_searching(self):
         code, text = self.run_hunt('1-1', ask=lambda *a, **k: {'valid': False, 'reason': 'n вне диапазона'})
         self.assertIn('✘ отклонён: Агент-валидатор: n вне диапазона', text)

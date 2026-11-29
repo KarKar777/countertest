@@ -7,7 +7,7 @@ from . import radio, validators_a, validators_b, validators_final
 from .validators_b import ReviewRequired
 
 
-VERSION = 'semantic-and-validity-4'
+VERSION = 'semantic-and-validity-5'
 VALIDATORS = {**validators_a.VALIDATORS, **validators_b.VALIDATORS, radio.STATEMENT: radio.validate,
               **validators_final.VALIDATORS}
 CHECKERS = {}

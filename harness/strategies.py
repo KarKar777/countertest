@@ -90,7 +90,8 @@ KINDS = ('WA', 'TL', 'RE')
 
 def weights_for(pair, findings, focus=None):
     """Kind weights: base split, nudged by the solution language and by --focus."""
-    kind = {'WA': 1.0, 'TL': 0.45, 'RE': 0.45}
+    # Tuned on the first 56 live attempts: small WA inputs rarely broke anything, TL/RE did.
+    kind = {'WA': 0.8, 'TL': 0.65, 'RE': 0.55}
     if pair.language == 'py':
         kind['TL'] += 0.15          # Python solutions often lose on time first
     if re.search(rb'\b[0-9]{4,}\b', pair.candidate) and not re.search(rb'\b[0-9]{4,}\b', pair.reference):

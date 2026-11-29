@@ -209,7 +209,11 @@ def confirm(pair, data, result, generator_source, args):
 
 def build_hint(state, strategy, custom):
     parts = [custom or strategy.prompt,
+             'Не используй примеры из условия: на них решение уже проверено. '
              'Пиши кратко: каждая гипотеза и план — одно-два предложения, иначе ответ обрежется.']
+    tried = list(dict.fromkeys(e['input'] for e in state.log if e.get('input')))[-8:]
+    if tried:
+        parts.append('Эти входы уже проверены и не ломают решение, не повторяй их: ' + json.dumps(tried, ensure_ascii=False))
     if strategy.key == 'review' and state.findings:
         finding = state.findings[(state.attempts) % len(state.findings)]
         lines = state.pair.candidate.decode('utf-8', errors='replace').splitlines()

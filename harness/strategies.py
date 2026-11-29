@@ -32,8 +32,8 @@ class Strategy:
 
 S = ' Маленький вход, ответ посчитай вручную.'
 L = ' Максимальные размеры.'
-STRESS = (' Не вызывай random.seed: харнесс сам запустит генератор много раз с разными seed. '
-          'Каждый запуск печатает один полный допустимый тест.')
+STRESS = (' Используй модуль random без seed (random.randint, random.choice); харнесс запустит генератор '
+          'много раз с разными seed, и каждый запуск должен печатать другой полный допустимый тест.')
 
 POOL = (
     # Wrong answer, small inputs.
@@ -107,8 +107,15 @@ def weights_for(pair, findings, focus=None):
     return kind
 
 
+STRESS_SHARE = 0.25   # one stress request runs 40 tests, so it gets a fixed share of its own
+
+
 def choose(pair, rng, findings=(), recent=(), focus=None):
-    """Draw a kind by its share, then a strategy of that kind; skip the last three keys."""
+    """Stress with a fixed share; otherwise a kind by its share, then a strategy of that kind."""
+    stress = [s for s in POOL if s.repeat > 1 and s.key not in recent[-1:]]
+    explored = {s.kind for s in (*POOL, REVIEW) if s.key in recent} >= set(KINDS)
+    if stress and (explored or focus) and focus in (None, 'WA') and rng.random() < STRESS_SHARE:
+        return rng.choices(stress, weights=[s.weight for s in stress], k=1)[0]
     kinds = weights_for(pair, findings, focus)
     options = list(POOL) + ([REVIEW] if findings else [])
     blocked = set(recent[-3:])
@@ -125,11 +132,17 @@ def choose(pair, rng, findings=(), recent=(), focus=None):
 
 
 SEED_CALL = re.compile(r'^(\s*)(?:random\.)?seed\s*\(.*\)\s*$', re.M)
+OWN_RNG = re.compile(r'\bRandom\s*\(\s*[^()]*\)')
 
 
 def seeded(source, seed):
-    """Generator source for one stress run: our seed first, Qwen's own seed calls disabled."""
+    """Generator source for one stress run: our seed first, Qwen's own seeds overridden.
+
+    random.seed(...) lines are disabled and random.Random(<anything>) instances get our seed,
+    so every run prints a different test even if Qwen hard-coded a seed.
+    """
     body = SEED_CALL.sub(r'\1pass', source)
+    body = OWN_RNG.sub(f'Random({seed})', body)
     return f'import random as _harness_random\n_harness_random.seed({seed})\n{body}'
 
 

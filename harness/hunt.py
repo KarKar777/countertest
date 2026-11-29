@@ -16,6 +16,7 @@ Pipeline for one pair:
 """
 import argparse
 from collections import Counter
+from contextlib import nullcontext
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -40,6 +41,7 @@ from .submit import Submitter
 
 
 FATAL_HTTP = ('HTTP 401', 'HTTP 403')
+RETRY_HTTP = ('HTTP 429', 'HTTP 502', 'HTTP 503', 'HTTP 504')
 # The server limits concurrent generations per key: waiting a little is enough.
 RATE_LIMIT_PAUSE = (10, 15, 20, 30)
 STATUS_EVERY = 60
@@ -94,6 +96,9 @@ class PairState:
     recent: list = field(default_factory=list)
     log: list = field(default_factory=list)
     findings: list = None          # None until the reviewer ran
+    retry_attempt: tuple = None
+    sampled: bool = False
+    sampling_error: str = ''
     reviewing: bool = False
     custom: list = field(default_factory=list)
     prepared: object = None
@@ -155,14 +160,18 @@ class Gate:
     def __enter__(self):
         with self.condition:
             while True:
+                if time.monotonic() >= getattr(self, 'deadline', math.inf):
+                    raise provider.ProviderError('Исчерпано время ожидания Qwen')
                 delay = self.until - time.monotonic()
                 if delay <= 0 and self.active < self.limit:
                     self.active += 1
                     return self
                 self.condition.wait(timeout=max(0.05, min(delay, 1.0)) if delay > 0 else 1.0)
 
-    def __exit__(self, *exc):
+    def __exit__(self, exc_type, error, traceback):
         with self.condition:
+            if isinstance(error, provider.ProviderError) and str(error).startswith(RETRY_HTTP):
+                self.hit()
             self.active -= 1
             self.condition.notify_all()
         return False
@@ -211,52 +220,38 @@ def review_agent(pair, args):
     return [f for f in findings if isinstance(f, dict)][:6], ''
 
 
-VALIDATOR_INSTRUCTIONS = (
-    'Ты строгий проверяющий входных данных олимпиадной задачи. По условию проверь, что вход полностью '
-    'соответствует формату и всем ограничениям (диапазоны, количество чисел, гарантии вроде различности, '
-    'связности, отсутствия пересечений). Ничего не придумывай сверх условия. Верни только JSON-объект '
-    '{"valid": true или false, "reason": "кратко, какое ограничение проверено или нарушено"}.'
-)
-
-
-def validator_agent(pair, data, generator_source, args):
-    if len(data) <= 20000:
-        shown = data.decode('utf-8', errors='replace')
-        note = 'Полный вход.'
-    else:
-        shown = data[:3000].decode('utf-8', errors='replace')
-        note = (f'Вход занимает {len(data)} байт; показаны первые 3000. Ниже исходник генератора, '
-                'который его печатает: проверь ограничения по нему.')
-    content = json.dumps({'statement': pair.statement, 'input': shown, 'note': note,
-                          'generator': generator_source or ''}, ensure_ascii=False)
-    answer = provider.ask_json(VALIDATOR_INSTRUCTIONS, content, timeout=args.timeout, max_tokens=1024,
-                               temperature=0.0)
-    return answer.get('valid') is True, str(answer.get('reason', ''))[:300]
-
-
-def confirm(pair, data, result, generator_source, args):
-    """(status, reason, source): confirmed or rejected — never a manual step.
-
-    When admissibility cannot be proven automatically the input is sent anyway: the judge's
-    verdict (polled after submission) rejects it and reopens the pair if it was wrong.
-    """
+def confirm(pair, data, result, generator_source, args, gate=None):
     decision = auto_review.review(pair, data, result)
     if decision is not None:
         return ('confirmed' if decision.confirmed else 'rejected'), decision.reason, 'auto_review'
-    solution = result.get('solution', {}).get('status')
+    digest = sha256(pair.statement.encode()).hexdigest()
+    status = result.get('solution', {}).get('status')
     if result.get('input_status') == 'validated':
-        if solution in ('runtime_error', 'cpu_timeout', 'memory_limit'):
-            return 'confirmed', f'Вход прошёл валидатор, решение получило {solution}', 'validator'
-        return 'confirmed', 'Вход прошёл валидатор, вывод решения отклонён чекером', 'validator'
-    known = sha256(pair.statement.encode()).hexdigest() in checker.VALIDATORS
-    if known:
-        detail = result.get('input_status_detail') or 'валидатор не смог проверить всё'
-        return 'confirmed', f'Отправляю без полной проверки ({detail}); решит джадж', 'unverified'
+        if status in ('runtime_error', 'cpu_timeout', 'memory_limit'):
+            return 'confirmed', f'Вход прошёл валидатор, решение получило {status}', 'validator'
+        if digest in checker.JUDGES or digest in checker.CHECKERS:
+            return 'confirmed', result['reason'], 'checker'
+    outputs = {role: result.get(role, {}).get('stdout', '') for role in ('reference', 'solution')}
+    if status != 'ok' or len(data) + sum(len(value) for value in outputs.values()) > 20000:
+        return 'pending_review', 'Недостаточно данных для полной проверки', 'pending'
+    content = json.dumps({'statement': pair.statement, 'input': data.decode(errors='replace'),
+                          'outputs': outputs}, ensure_ascii=False)
     try:
-        valid, reason = validator_agent(pair, data, generator_source, args)
+        with gate or nullcontext():
+            answer = provider.ask_json(
+                'Проверь весь вход и оба ответа по условию, включая допуски и равноправные ответы. '
+                'Верни JSON с полями valid (вход допустим), reference_correct, solution_correct '
+                '(true/false либо null при неопределённости) и reason с конкретным обоснованием.',
+                content, timeout=args.timeout, max_tokens=1024, temperature=0.0)
     except provider.ProviderError as error:
-        return 'confirmed', f'Агент-валидатор недоступен ({error}); решит джадж', 'unverified'
-    return ('confirmed' if valid else 'rejected'), f'Агент-валидатор: {reason}', 'agent'
+        return 'pending_review', str(error), 'pending'
+    reason = 'Агент-валидатор: ' + str(answer.get('reason') or '')[:300]
+    if answer.get('valid') is False or answer.get('solution_correct') is True:
+        return 'rejected', reason, 'agent'
+    if (answer.get('valid') is True and answer.get('reference_correct') is True
+            and answer.get('solution_correct') is False and answer.get('reason')):
+        return 'confirmed', reason, 'agent'
+    return 'pending_review', reason, 'pending'
 
 
 # ---------------------------------------------------------------- one attempt
@@ -269,6 +264,15 @@ def describe_input(data):
         return data.decode('utf-8', errors='replace')
     head = ' '.join(data[:80].decode('utf-8', errors='replace').split())
     return f'{head} … ({len(data) // 1024} КБ)'
+
+
+def observed_match(pair, reference, solution, reason):
+    observed = f'reference={reference[:160]!r}, solution={solution[:160]!r}'
+    if ('раскраска корректна' in reason and
+            sha256(pair.statement.encode()).hexdigest() == checker.radio.STATEMENT):
+        delta, coloring = checker.radio.match_difference(reference, solution)
+        observed += f'. Оба ответа приняты: {coloring}, |R_ref − R_sol|={delta:.3g}'
+    return observed
 
 
 def build_hint(state, strategy, custom):
@@ -308,28 +312,50 @@ def shown_hint(state, strategy, custom):
     return text
 
 
-def stress_run(pair, source, repeat, campaign, hypothesis, sandbox=None):
+def stress_run(pair, source, repeat, campaign, hypothesis, sandbox=None, event=None, deadline=math.inf):
     """Run one Qwen generator with `repeat` seeds; stop at the first discrepancy."""
     last, variants, fresh = None, 0, 0
     fresh_match = fresh_other = None
     matches = 0
+    counts = Counter()
+    colorings = Counter()
+    max_power_delta = 0.0
+    radio_task = sha256(pair.statement.encode()).hexdigest() == checker.radio.STATEMENT
+    errors = Counter()
+    rejected = set()
+    if (campaign / 'history.sqlite3').exists():
+        with history.connect(campaign) as db:
+            rejected = set(history.rejected_checks(campaign, db))
     for seed in range(repeat):
+        if time.monotonic() >= deadline:
+            break
         try:
-            data = run_generator(strategies.seeded(source, seed).encode())
-        except provider.ProviderError:
-            if last is None and seed == repeat - 1:
+            data = run_generator(strategies.seeded(source, seed).encode(), sandbox.backend if sandbox else None)
+        except provider.ProviderError as error:
+            counts['generator_error'] += 1
+            errors[str(error)] += 1
+            if last is None and (errors[str(error)] >= 3 or seed == repeat - 1):
                 raise
             continue
         variants += 1
-        result = check(pair, data, campaign, True, f'{hypothesis} [seed {seed}]', sandbox=sandbox)
+        seed_event = {**event, 'seed': seed} if event else None
+        result = check(pair, data, campaign, True, f'{hypothesis} [seed {seed}]',
+                       sandbox=sandbox, event=seed_event)
+        if result['id'] in rejected:
+            result = {**result, 'verdict': 'rejected'}
+        counts[result['verdict']] += 1
+        if radio_task and result['verdict'] == 'match':
+            delta, coloring = checker.radio.match_difference(result['reference']['stdout'], result['solution']['stdout'])
+            max_power_delta = max(max_power_delta, delta)
+            colorings[coloring] += 1
         last = (data, result)
         if result.get('infrastructure'):
             break
         if result.get('duplicate') or result['verdict'] == 'running':
             continue
+        fresh += 1
         if result['verdict'] == 'candidate':
             break
-        fresh += 1
         if result['verdict'] == 'match':
             matches += 1
             fresh_match = last
@@ -344,24 +370,55 @@ def stress_run(pair, source, repeat, campaign, hypothesis, sandbox=None):
         if matches < fresh and fresh_other:
             reason += f'; {fresh_other[1].get("reason", fresh_other[1]["verdict"])}'
         result = {**result, 'duplicate': fresh == 0, 'reason': reason}
+    result = {**result, '_stress_counts': dict(counts), '_fresh': fresh}
+    if colorings:
+        summary = (f'Чекер принял оба ответа на {sum(colorings.values())} входах. '
+                   f'Максимальная разница мощностей двух программ {max_power_delta:.3g}; '
+                   f'допуск к оптимуму {checker.radio.POWER_TOLERANCE:g}. '
+                   + ', '.join(f'{key}: {count}' for key, count in colorings.items()))
+        result = {**result, '_match_feedback': summary, 'reason': result['reason'] + '. ' + summary}
+        if event is not None:
+            event['match_feedback'] = summary
     return data, result, variants
 
 
 def attempt_job(state, strategy, custom, args, gate, campaign):
     pair = state.pair
-    hint = build_hint(state, strategy, custom)
-    event = {'pair': pair.id, 'mock': False, 'hint': custom or strategy.prompt, 'strategy': strategy.key,
+    sampling = strategy.key == 'sampling'
+    hint = strategy.prompt if sampling else build_hint(state, strategy, custom)
+    if sampling and state.sampling_error:
+        hint += f' Исправь ошибку предыдущего генератора: {state.sampling_error}. Проверь точку входа и печать.'
+    event = {'pair': pair.id, 'mock': False, 'hint': hint, 'strategy': strategy.key,
              'kind': strategy.kind, 'response_format': 'plain' if strategy.response_format == 'input' else strategy.response_format}
+    plan_first = not sampling and args.plan_first and strategy.kind == 'WA'
+    if plan_first:
+        hint += (' Перед созданием входа сравни два допустимых малых случая. Для каждого оцени '
+                 'результаты эталона и решения. Выбери случай с конкретным расхождением и проверь '
+                 'его по ограничениям условия и истории попыток. В поле гипотезы кратко укажи '
+                 'условие расхождения и прогноз обоих ответов, затем дай вход в заданном формате.')
+    if args.wa_only and not sampling:
+        hint += ' Нужен малый допустимый вход, на котором обе программы штатно завершаются. Сравни математические ответы.'
+    if sha256(pair.statement.encode()).hexdigest() == checker.radio.STATEMENT:
+        hint += (' Проверь формат до ответа: разные точки на целочисленной решётке. '
+                 'Для каждой координаты нужен токен целого числа; десятичные приближения недопустимы. '
+                 'Чекер отдельно сравнивает каждую мощность с оптимумом при допуске 1e-6. '
+                 'Если предсказываешь WA, оцени отклонение от оптимума или укажи конфликтующую пару '
+                 'одноцветных вышек. Смена меток частот сама по себе допустима.')
+    event['hint'] = hint
+    event['plan_first'] = plan_first
     started = time.monotonic()
     generator_source = ''
     try:
         max_tokens = 3072 if strategy.response_format == 'generator' else 2048
+        if plan_first:
+            max_tokens = 8192
+        event['max_tokens'] = max_tokens
         with gate:
             started = time.monotonic()
 
             def generate(budget):
                 return provider.generate(pair, False, args.timeout, budget, hint, event['response_format'],
-                                         focus=strategy.focus, temperature=args.temperature)
+                                         focus='sampling' if sampling else strategy.focus, temperature=args.temperature)
             try:
                 data, hypothesis = generate(max_tokens)
             except provider.TruncatedCompletion as error:
@@ -376,22 +433,26 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
         if strategy.response_format == 'generator':
             generator_source = data.decode('utf-8', errors='replace')
             event['generator'] = generator_source
-        if strategy.repeat > 1:
-            data, result, variants = stress_run(pair, generator_source, strategy.repeat, campaign, hypothesis, state.prepared)
+        if sampling or strategy.repeat > 1:
+            data, result, variants = stress_run(pair, generator_source, strategy.repeat, campaign, hypothesis, state.prepared, event,
+                                               deadline=args.generation_deadline)
             event['variants'] = variants
+            event['stress_counts'] = result['_stress_counts']
+            event['fresh_inputs'] = result['_fresh']
             result = {**result, '_variants': variants}
         else:
             if strategy.response_format == 'generator':
                 data = run_generator(data)
-            result = check(pair, data, campaign, True, hypothesis, sandbox=state.prepared)
+            result = check(pair, data, campaign, True, hypothesis, sandbox=state.prepared, event=event)
     except provider.ProviderError as error:
         text = str(error)
         verdict = 'format_error' if isinstance(error, provider.CompletionFormatError) else 'provider_error'
         if verdict == 'provider_error' and 'генератор' in text.lower():
             verdict = 'generator_error'
         history.provider_event(campaign, {**event, 'verdict': 'provider_error', 'attempt_verdict': verdict, 'reason': text})
-        if text.startswith(('HTTP 429', 'HTTP 502', 'HTTP 503', 'HTTP 504')):   # overloaded server: wait, retry
-            pause, limit = gate.hit()
+        if text.startswith(RETRY_HTTP):
+            with gate.condition:
+                pause, limit = max(0, round(gate.until - time.monotonic())), gate.limit
             return Outcome('rate_limited', pair.id, strategy,
                            reason=f'пауза {pause} с, одновременных запросов теперь {limit}')
         return Outcome('attempt', pair.id, strategy, verdict, text[-450:], seconds=time.monotonic() - started,
@@ -402,8 +463,9 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
         history.provider_event(campaign, {**event, 'verdict': 'invalid_input', 'reason': str(error)})
         return Outcome('attempt', pair.id, strategy, 'invalid_input', str(error)[:200],
                        seconds=time.monotonic() - started)
-    history.provider_event(campaign, {**event, 'id': result.get('id'), 'verdict': result['verdict'],
-                                      'hypothesis': hypothesis, 'duplicate': result.get('duplicate', False)})
+    if result['verdict'] != 'candidate' or result.get('duplicate'):
+        history.provider_event(campaign, {**event, 'id': result.get('id'), 'verdict': result['verdict'],
+                                          'hypothesis': hypothesis, 'duplicate': result.get('duplicate', False)})
     verdict = result['verdict']
     if verdict == 'running' or result.get('duplicate'):
         verdict = 'duplicate'          # the same bytes were (or are being) checked by another attempt
@@ -411,9 +473,13 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
                       time.monotonic() - started, data, result, hint=shown_hint(state, strategy, custom))
     if result.get('infrastructure'):
         outcome.fatal = result.get('reason', 'Среда запуска недоступна')
-    if verdict == 'candidate' and not state.done:
-        with gate:
-            outcome.confirmation = confirm(pair, data, result, generator_source, args)
+    if result['verdict'] == 'candidate' and result.get('duplicate'):
+        with history.connect(campaign) as db:
+            previous = db.execute('SELECT status FROM candidate_reviews WHERE id=?', (result['id'],)).fetchone()
+            if (not previous or previous[0] == 'pending_review') and result['id'] not in history.rejected_checks(campaign, db):
+                outcome.verdict = 'candidate'
+    if outcome.verdict == 'candidate' and state.done in ('', 'found'):
+        outcome.confirmation = confirm(pair, data, result, generator_source, args, gate)
     return outcome
 
 
@@ -435,7 +501,7 @@ def record_review(campaign, pair, result, data, reason):
     manifest['checks'] = [c for c in manifest['checks'] if c.get('id') != result['id']]
     manifest['checks'].append({'pair': pair.id, 'id': result['id'], 'sha256': sha256(data).hexdigest(),
                                'origin': 'organizer-qwen', 'confirmed': True,
-                               'validity': reason, 'failure': result.get('reason', '')})
+                               'review_version': 2, 'validity': reason, 'failure': result.get('reason', '')})
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     temporary.replace(path)
@@ -455,6 +521,7 @@ class Hunt:
         self.submitter = None
         self.submit_pending = False
         self.submissions = 0
+        self.backups = set()
         self.watching = []             # [submission_id, {pair: check id}, next poll time]
         self.hacked_checked = 0.0
         self.log_path = self.campaign / 'hunt' / 'attempts.jsonl'
@@ -494,19 +561,22 @@ class Hunt:
                            coalesce(json_extract(e.result,'$.hypothesis'),json_extract(c.result,'$.hypothesis'),''),
                            coalesce(json_extract(c.result,'$.verdict'),json_extract(e.result,'$.attempt_verdict'),
                                     json_extract(e.result,'$.verdict')),
-                           coalesce(json_extract(c.result,'$.reason'),json_extract(e.result,'$.reason'),''),
-                           substr(json_extract(c.result,'$.reference.stdout'),1,160),
-                           substr(json_extract(c.result,'$.solution.stdout'),1,160)
+                           coalesce(json_extract(e.result,'$.match_feedback'),json_extract(c.result,'$.reason'),json_extract(e.result,'$.reason'),''),
+                           json_extract(c.result,'$.reference.stdout'), json_extract(c.result,'$.solution.stdout')
                     FROM provider_events e LEFT JOIN checks c
                       ON c.id=json_extract(e.result,'$.id') AND c.pair=e.pair
                     WHERE e.pair=? AND json_extract(e.result,'$.mock')=0
+                      AND NOT (coalesce(json_extract(e.result,'$.reason'),'') GLOB 'HTTP 429*'
+                               OR coalesce(json_extract(e.result,'$.reason'),'') GLOB 'HTTP 50[234]*')
                     ORDER BY e.event_id DESC LIMIT 8
                 """, (key,)).fetchall()
                 for head, size, hypothesis, verdict, reason, ref, sol in reversed(rows):
                     preview = describe_input(head or b'')
                     if size and size > SMALL_INPUT:
                         preview = f'{" ".join(head[:80].decode(errors="replace").split())} … ({size} байт)'
-                    observed = f'reference={ref!r}, solution={sol!r}' if verdict == 'match' else ''
+                    observed = ''
+                    if verdict == 'match' and ref is not None and sol is not None:
+                        observed = observed_match(state.pair, ref, sol, reason)
                     state.log.append(dict(label='история', verdict=verdict, reason=reason,
                                           hypothesis=hypothesis, input=preview, observed=observed))
 
@@ -527,24 +597,27 @@ class Hunt:
             state = states.get(pair_id)
             if not state or state.done or identifier in rejected:
                 continue
+            with history.connect(self.campaign) as db:
+                previous = json.loads(db.execute('SELECT result FROM checks WHERE id=?', (identifier,)).fetchone()[0])
+            if history.check_id(state.pair, data, previous['settings']) != identifier:
+                continue
             result = check(state.pair, data, self.campaign, True, hypothesis or 'перепроверка')
-            if result['id'] == identifier:
-                continue                                   # nothing changed since that check
-            history.provider_event(self.campaign, {'pair': pair_id, 'id': result['id'], 'verdict': result['verdict'],
-                                                   'hypothesis': hypothesis, 'mock': False, 'recheck_of': identifier})
+            if result['id'] != identifier:
+                history.provider_event(self.campaign, {'pair': pair_id, 'id': result['id'], 'verdict': result['verdict'],
+                                                       'hypothesis': hypothesis, 'mock': False, 'recheck_of': identifier})
+            if result['verdict'] in ('inconclusive', 'running'):
+                continue
             if result['verdict'] != 'candidate':
                 history.reject(self.campaign, identifier, f'перепроверка: {result["verdict"]} — {result.get("reason", "")}')
                 continue
-            with self.gate:
-                status, reason, source = confirm(state.pair, data, result, '', self.args)
+            status, reason, source = confirm(state.pair, data, result, '', self.args, self.gate)
             self.console.line(f'{pair_id:<5} перепроверка кандидата: {status} — {reason}')
+            history.record_decision(self.campaign, result['id'], status, reason)
             if status == 'confirmed':
                 if source != 'auto_review':
                     record_review(self.campaign, state.pair, result, data, reason)
                 state.done, state.note = 'found', f'перепроверка: {reason}'
                 self.submit_pending = True
-            elif status == 'rejected':
-                history.reject(self.campaign, result['id'], reason)
 
     def refresh_hacked(self, states, force=False):
         if self.args.no_skip_hacked or (not force and time.monotonic() - self.hacked_checked < HACKED_REFRESH):
@@ -555,8 +628,6 @@ class Hunt:
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             self.console.line(f'Не удалось узнать прогресс в тест-системе ({error}); ищу по всем парам.')
             return
-        if force:
-            self.reconcile_sent(states, hacked)
         for key in hacked & set(states):
             if states[key].done not in ('hacked',):
                 if not force:
@@ -565,10 +636,18 @@ class Hunt:
 
     # -- scheduling
     def next_job(self, states, running_reviews):
-        active = [s for s in states.values() if not s.done]
+        waiting = {key for _, ids, _ in self.watching for key in ids}
+        active = [s for s in states.values() if not s.done or
+                  (s.done == 'found' and s.pair.id in waiting and s.pair.id not in self.backups)]
+        if active and any(not s.done for s in active):
+            active = [s for s in active if not s.done]
         if not active:
             return None
-        cap = max(1, math.ceil(self.args.workers / len(active)))
+        if self.args.stress_tests:
+            initial = [s for s in active if not s.sampled]
+            if initial:
+                active = initial
+        # One generation per pair: its next prompt must see the previous result.
         # Fewest attempts first keeps the search breadth-first across pairs.
         for state in sorted(active, key=lambda s: (s.attempts + s.in_flight, int(s.pair.id.split('-')[1]), int(s.pair.id.split('-')[0]))):
             if state.prepared is None:
@@ -576,23 +655,45 @@ class Hunt:
                     continue
                 state.preparing = True
                 return ('prepare', state)
-            # Finish a pair's review before choosing its first hypothesis.
+            if state.retry_attempt and not state.in_flight:
+                strategy, custom = state.retry_attempt
+                state.retry_attempt = None
+                return ('attempt', state, strategy, custom)
+            if self.args.stress_tests and not state.sampled:
+                if not state.in_flight:
+                    return ('attempt', state, strategies.sampling(self.args.stress_tests), None)
+                continue
             if not self.args.no_review and state.findings is None and not state.reviewing:
                 state.reviewing = True
                 return ('review', state)
             if state.reviewing:
                 continue
-            if state.in_flight >= cap or (self.args.attempts and state.attempts + state.in_flight >= self.args.attempts):
+            if state.in_flight or (self.args.attempts and state.attempts + state.in_flight >= self.args.attempts):
                 continue
+            last = state.log[-1] if state.log else {}
+            pivot = last.get('verdict') in ('match', 'duplicate') and bool(last.get('observed'))
             if state.custom:
                 custom = state.custom.pop(0)
                 mode = self.args.hint_mode or ('benchmark' if self.args.focus == 'TL' else 'input')
-                strategy = strategies.REVIEW_MODES[mode]
-            elif state.review_hints:
+                strategy = strategies.REVIEW_MODES['input' if self.args.wa_only else mode]
+            elif state.review_hints and not pivot:
                 strategy, custom = state.review_hints.pop(0)
+                if self.args.wa_only:
+                    strategy = strategies.REVIEW
             else:
                 custom = None
-                strategy = strategies.choose(state.pair, self.rng, (), state.recent, self.args.focus)
+                if self.args.wa_only:
+                    pool = [s for s in strategies.POOL if s.kind == 'WA' and s.response_format == 'input']
+                    fresh = [s for s in pool if s.key not in state.recent[-8:]]
+                    strategy = self.rng.choice(fresh or pool)
+                else:
+                    strategy = strategies.choose(state.pair, self.rng, (), state.recent, self.args.focus)
+            if pivot:
+                custom = (f'{custom or strategy.prompt} Сменить гипотезу: предыдущее предсказание '
+                          f'{last.get("hypothesis", "")[:320]} проверено на входе {last["input"]!r}. '
+                          f'Наблюдение: {last["observed"]}. Чекер: {last.get("reason", "")[:240]}. '
+                          'Выбери другое условие в коде с другой причиной расхождения. '
+                          'Учитывай допустимую точность и равноправные варианты ответа.')
             state.recent.append(strategy.key)
             return ('attempt', state, strategy, custom)
         return None
@@ -602,15 +703,22 @@ class Hunt:
             return self.search(Path(build_dir))
 
     def search(self, build_dir):
+        deadline = time.monotonic() + self.args.minutes * 60 if self.args.minutes else math.inf
+        self.args.generation_deadline = self.gate.deadline = deadline
         states = self.select_pairs()
         self.print_plan(states)
         if self.args.submit:
             self.submitter = Submitter(self.args.archive, self.campaign, client=PROJECT / 'client.py',
                                        interval=self.args.submit_interval)
-        deadline = time.monotonic() + self.args.minutes * 60 if self.args.minutes else math.inf
-        self.args.generation_deadline = deadline
+            for answer in self.submitter.verdicts():
+                for pair, verdict in answer['results'].items():
+                    if pair in states and 'HACKED' in (verdict if isinstance(verdict, list) else [verdict]):
+                        states[pair].done, states[pair].note = 'hacked', 'сохранённый вердикт джаджа'
+            self.watching = self.submitter.unresolved()
+            self.submit_pending = True
         last_status = time.monotonic()
         futures = {}
+        idle_since = None
         with ThreadPoolExecutor(self.args.workers) as pool:
             try:
                 while True:
@@ -630,9 +738,17 @@ class Hunt:
                                                  self.gate, self.campaign)
                         futures[future] = job
                     if not futures:
+                        self.flush_submission()
+                        if self.submitter and (self.watching or self.submit_pending) and time.monotonic() < deadline:
+                            idle_since = idle_since or time.monotonic()
+                            self.poll_verdicts(states)
+                            if math.isfinite(deadline) or time.monotonic() - idle_since < 60:
+                                time.sleep(0.2)
+                                continue
                         if time.monotonic() >= deadline:
                             self.console.line('Лимит времени исчерпан.')
                         break
+                    idle_since = None
                     finished, _ = wait(futures, timeout=5, return_when=FIRST_COMPLETED)
                     for future in finished:
                         job = futures.pop(future)
@@ -671,8 +787,11 @@ class Hunt:
         if cache.is_file():
             return Outcome('review', state.pair.id, findings=json.loads(cache.read_text(encoding='utf-8')),
                            reason='из кэша')
-        with self.gate:
-            findings, error = review_agent(state.pair, self.args)
+        try:
+            with self.gate:
+                findings, error = review_agent(state.pair, self.args)
+        except provider.ProviderError as failure:
+            findings, error = [], str(failure)
         if error.startswith(('HTTP 429', 'HTTP 502', 'HTTP 503', 'HTTP 504')):
             self.gate.hit()
             return Outcome('review', state.pair.id, findings=None, reason=error)
@@ -702,23 +821,24 @@ class Hunt:
             return
         state.in_flight -= 1
         if outcome.kind == 'rate_limited':
-            if job[2].key in state.recent:
-                offset = state.recent[::-1].index(job[2].key)
-                state.recent.pop(len(state.recent) - offset - 1)
-            if job[3]:
-                state.review_hints.insert(0, (job[2], job[3]))
+            state.retry_attempt = (job[2], job[3])
             self.stats['rate_limited'] += 1
             self.console.line(f'{state.pair.id:<5} сервер Qwen перегружен (429/5xx), {outcome.reason}; попытка повторится')
             return
+        if job[2].key == 'sampling':
+            if outcome.verdict in ('generator_error', 'format_error') and not state.sampling_error:
+                state.sampling_error = outcome.reason
+            else:
+                state.sampled = True
         state.attempts += 1
         self.stats['attempts'] += 1
         self.stats[outcome.verdict] += 1
         strategy = outcome.strategy
         self.by_strategy[strategy.label] += 1
         observed = ''
-        if outcome.verdict == 'match' and (outcome.result or {}).get('reference'):
-            observed = ', '.join(f'{role}={outcome.result[role]["stdout"][:160]!r}'
-                                 for role in ('reference', 'solution'))
+        if (outcome.result or {}).get('verdict') == 'match' and outcome.result.get('reference'):
+            observed = observed_match(state.pair, outcome.result['reference']['stdout'],
+                                      outcome.result['solution']['stdout'], outcome.reason)
         state.log.append({'observed': observed, 'label': strategy.label, 'verdict': outcome.verdict,
                           'hypothesis': outcome.hypothesis, 'reason': outcome.reason,
                           'input': describe_input(outcome.data)})
@@ -726,19 +846,23 @@ class Hunt:
         if outcome.fatal:
             raise Fatal(outcome.fatal)
         self.print_attempt(state, outcome)
-        if outcome.verdict == 'candidate' and outcome.confirmation:
+        if outcome.verdict == 'candidate' and outcome.confirmation and state.done != 'hacked':
             state.candidates += 1
             status, reason, source = outcome.confirmation
+            history.record_decision(self.campaign, outcome.result['id'], status, reason)
             if status == 'confirmed':
+                if state.done == 'found':
+                    self.backups.add(state.pair.id)
                 self.found_by_strategy[strategy.label] += 1
                 if source != 'auto_review':
                     record_review(self.campaign, state.pair, outcome.result, outcome.data, reason)
                 state.done, state.note = 'found', f'{strategy.label}: {reason}'
-                mark = '➜ ОТПРАВЛЯЮ (проверит джадж)' if source == 'unverified' else '✔ ПОДТВЕРЖДЁН'
+                mark = '✔ ПОДТВЕРЖДЁН'
                 self.console.line(f'{state.pair.id:<5}   {mark}: {reason}. Вход: {outcome.result.get("candidate")}')
                 self.submit_pending = True
+            elif status == 'pending_review':
+                self.console.line(f'{state.pair.id:<5}   ожидает проверки: {reason}')
             elif status == 'rejected':
-                history.reject(self.campaign, outcome.result['id'], reason)
                 self.console.line(f'{state.pair.id:<5}   ✘ отклонён: {reason}')
         if not state.done and self.args.attempts and state.attempts >= self.args.attempts and state.in_flight == 0:
             state.done = 'exhausted'
@@ -752,6 +876,8 @@ class Hunt:
             self.console.line(f'ОТПРАВКА: ошибка — {error}')
             self.submit_pending = False
             return
+        if result.get('omitted'):
+            self.console.line('В лимит накопительного ZIP не вошли пары: ' + ', '.join(result['omitted']))
         if result['status'] == 'deferred':
             return                                        # interval not over yet, retry on the next tick
         self.submit_pending = False
@@ -782,9 +908,14 @@ class Hunt:
             if answer.get('state') != 'DONE':
                 entry[2] = time.monotonic() + 3
                 continue
+            if not isinstance(answer.get('results'), dict) or not ids.keys() <= answer['results'].keys():
+                entry[2] = time.monotonic() + 5
+                continue
             self.watching.remove(entry)
             for pair, verdicts in (answer.get('results') or {}).items():
                 verdicts = verdicts if isinstance(verdicts, list) else [verdicts]
+                if pair not in ids:
+                    continue
                 state = states.get(pair)
                 if 'HACKED' in verdicts:
                     self.console.line(f'{pair:<5} ДЖАДЖ: HACKED ✔ — взлом засчитан')
@@ -794,29 +925,16 @@ class Hunt:
                 reason = f'тест-система: {", ".join(map(str, verdicts)) or "нет вердикта"}'
                 if pair in ids:
                     history.reject(self.campaign, ids[pair], reason)
+                    self.submit_pending = True
                 self.console.line(f'{pair:<5} ДЖАДЖ: {reason} — вход отклонён, пара снова в поиске')
-                if state and state.done in ('found', ''):
+                self.backups.discard(pair)
+                if state and state.done in ('found', '', 'exhausted'):
                     state.done, state.note = '', reason
                     state.log.append({'label': 'джадж', 'verdict': 'не засчитан', 'input': '',
                                       'hypothesis': f'предыдущий найденный вход не засчитан тест-системой ({reason}); '
                                                     'вероятно, он недопустим или ломает решение только локально'})
 
-    def reconcile_sent(self, states, hacked):
-        """Inputs we sent earlier for pairs the judge still does not count as hacked are rejected."""
-        if not self.submitter and not self.args.submit:
-            return
-        database = self.campaign / 'submissions' / 'submissions.sqlite3'
-        if not database.is_file():
-            return
-        import sqlite3
-        with sqlite3.connect(database) as db:
-            sent = {tuple(item) for row in db.execute("SELECT checks FROM submissions WHERE status='submitted'")
-                    for item in json.loads(row[0])}
-        for pair, identifier in sent:
-            state = states.get(pair)
-            if state and pair not in hacked and state.done == 'found':
-                history.reject(self.campaign, identifier, 'тест-система не засчитала отправленный вход')
-                state.done, state.note = '', 'прошлый отправленный вход не засчитан, ищу заново'
+            self.submitter.resolve(submission_id, answer)
 
     # -- output
     def print_plan(self, states):
@@ -841,7 +959,8 @@ class Hunt:
         if result.get('solution'):
             timing = f' · решение {result["solution"].get("status")} {result["solution"].get("elapsed_ms")} мс'
         if result.get('_variants'):
-            timing += f' · стресс: {result["_variants"]} тестов'
+            timing += (f' · стресс: {result["_variants"]} тестов, новых {result["_fresh"]}, '
+                       f'вердикты {result["_stress_counts"]}')
         detail = outcome.reason if outcome.verdict != 'match' else ''
         self.console.line(f'{state.pair.id:<5} #{state.attempts:<2} {outcome.strategy.label:<28} {verdict}{timing}'
                           f' · {outcome.seconds:.0f} с' + (f' — {detail[:140]}' if detail else ''))
@@ -865,6 +984,9 @@ class Hunt:
                'verdict': outcome.verdict, 'seconds': round(outcome.seconds, 1),
                'confirmation': outcome.confirmation[0] if outcome.confirmation else None,
                'variants': (outcome.result or {}).get('_variants'),
+               'stress_counts': (outcome.result or {}).get('_stress_counts'),
+               'match_feedback': (outcome.result or {}).get('_match_feedback'),
+               'fresh_inputs': (outcome.result or {}).get('_fresh'),
                'hint_chars': len(outcome.hint),
                'solution_status': (outcome.result or {}).get('solution', {}).get('status')}
         with self.log_path.open('a', encoding='utf-8') as log:
@@ -872,10 +994,6 @@ class Hunt:
 
     def finish(self, states):
         self.flush_submission(wait=bool(self.submitter))
-        stop = time.monotonic() + 60
-        while self.watching and time.monotonic() < stop:
-            self.poll_verdicts(states)
-            time.sleep(2)
         self.console.line('═' * 72)
         self.console.line(f'Итог за {self.console.elapsed() / 60:.1f} мин: попыток {self.stats["attempts"]}, '
                           f'расхождений {self.stats["candidate"]}, совпадений {self.stats["match"]}, '
@@ -899,6 +1017,10 @@ def parser():
                       help='параллельных запросов к Qwen (по умолчанию 2: сервер держит ~1 генерацию на ключ)')
     root.add_argument('--attempts', type=int, default=12,
                       help='попыток генерации на пару (по умолчанию 12; 0 — без лимита, пока не найдём)')
+    root.add_argument('--stress-tests', type=int, choices=range(1001), default=0, metavar='0..1000',
+                      help='число seed начального случайного генератора для каждой пары (0 отключает)')
+    root.add_argument('--wa-only', action='store_true', help='проверять математические ответы на малых входах')
+    root.add_argument('--plan-first', action='store_true', help='сравнить два случая перед генерацией WA, до 8192 токенов')
     root.add_argument('--minutes', type=float, default=0, help='общий лимит времени, 0 — без лимита')
     root.add_argument('--focus', choices=strategies.KINDS, help='искать в основном WA, TL или RE')
     root.add_argument('--hint', action='append', default=[], help='своя подсказка; используется первой, можно несколько')

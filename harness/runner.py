@@ -24,7 +24,10 @@ from time import monotonic
 
 OUTPUT_LIMIT = 1024 * 1024
 LINUX_VERSION = 'bwrap-seccomp-7'
-CXX_FLAGS = ('-std=c++17', '-O2', '-pipe', '-fmax-errors=3')
+CXX_STANDARD = os.environ.get('HACK_CXX_STANDARD', 'c++17')
+if CXX_STANDARD not in ('c++17', 'c++20'):
+    raise ValueError('HACK_CXX_STANDARD: ожидается c++17 или c++20')
+CXX_FLAGS = ('-std=' + CXX_STANDARD, '-O2', '-pipe', '-fmax-errors=3')
 PREFERRED_GCC = (13, 12, 11, 14)
 CPU_LAUNCHER = (
     'import os, signal, sys; '
@@ -455,3 +458,6 @@ def Sandbox():
 
 
 VERSION = mac_version() if backend() == 'macos' else LINUX_VERSION
+
+if CXX_STANDARD != 'c++17':
+    VERSION += '+' + CXX_STANDARD

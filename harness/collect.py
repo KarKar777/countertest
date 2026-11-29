@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from .history import check_id, rejected_checks
+from .history import check_id, has_table, rejected_checks
 from .source import Archive
 
 
@@ -18,6 +18,8 @@ def collect(archive_path, database, reviews=None, *, review_candidate=None, reje
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute('BEGIN')
         rejected = rejected_checks(database.parent, db)
+        confirmed = dict(db.execute("SELECT id, reason FROM candidate_reviews WHERE status='confirmed'")) if (
+            has_table(db, 'candidate_reviews')) else {}
         query = """
             SELECT p.result, c.id, c.pair, c.input, c.result
             FROM provider_events p
@@ -61,10 +63,17 @@ def collect(archive_path, database, reviews=None, *, review_candidate=None, reje
                             'hypothesis': event.get('hypothesis')},
             }
             review = reviews.get(identifier)
+            # Older hunt manifests marked incomplete validation and input-only model
+            # reviews as confirmed. Re-evaluate these entries, including copies in review.json.
+            if review and not review.get('review_version') and str(review.get('validity', '')).startswith(
+                    ('Отправляю без полной проверки', 'Агент-валидатор', 'Вход прошёл валидатор, вывод')):
+                review = None
             if review and all(review.get(field) == item[field] for field in ('pair', 'sha256', 'origin')):
-                for field in ('confirmed', 'validity', 'failure'):
+                for field in ('confirmed', 'validity', 'failure', 'review_version'):
                     if field in review:
                         item[field] = review[field]
+            if identifier in confirmed:
+                item.update(confirmed=True, validity=confirmed[identifier], review_version=2)
             if review_candidate is not None and item['confirmed'] is not True:
                 decision = review_candidate(current, data, result)
                 if decision is not None:

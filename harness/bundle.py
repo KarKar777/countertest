@@ -97,13 +97,17 @@ def write_bundle(manifest, history, output, *, synthetic=False):
             with closing(sqlite3.connect(uri, uri=True)) as db, ZipFile(staged, "w") as bundle:
                 db.execute("BEGIN")
                 rejected = rejected_checks(history.parent, db)
+                sizes = []
                 for pair, data in reviewed_rows(entries, db, rejected):
                     member = ZipInfo(f"{pair}.in")
                     member.compress_type = ZIP_DEFLATED
                     bundle.writestr(member, data)
+                    sizes.append((member.compress_size, pair))
             size = staged.tell()
             if size > MAX_UPLOAD_BYTES:
-                raise ValueError(f"Архив занимает {size} байт, предел {MAX_UPLOAD_BYTES}")
+                largest = ", ".join(f"{pair} ({length} байт)" for length, pair in sorted(sizes, reverse=True)[:5])
+                raise ValueError(f"Архив занимает {size} байт, предел {MAX_UPLOAD_BYTES}. "
+                                 f"Для накопительной посылки нужны меньшие входы: {largest}")
         # Refuse to overwrite the source archive or a previous submission.
         try:
             os.link(tmp, output)

@@ -144,6 +144,14 @@ def parse_completion(raw, response_format='input'):
             r'((?:(?:HYPOTHESIS|REFERENCE|SOLUTION):[^\r\n]*\r?\n)*)'
             r'BEGIN_INPUT\r?\n(.*?)\r?\nEND_INPUT', body, re.DOTALL)
         if not parsed:
+            lines = body.replace('\r\n', '\n').split('\n')
+            if lines.count('BEGIN_INPUT') == lines.count('END_INPUT') == 1 and lines[-1] == 'END_INPUT':
+                start = lines.index('BEGIN_INPUT')
+                if start < len(lines) - 2:
+                    try:
+                        return '\n'.join(lines[start+1:-1]).encode(), ' '.join(lines[:start])[:500]
+                    except UnicodeError:
+                        pass
             raise error('кандидат', 'ожидался блок BEGIN_INPUT/END_INPUT')
         header, data = parsed.groups()
         if re.search(r'(?m)^(?:BEGIN_INPUT|END_INPUT)\r?$', data):
@@ -201,6 +209,14 @@ def parse_completion(raw, response_format='input'):
     candidate = read_json(body, 'кандидат')
     if not isinstance(candidate, dict):
         raise error('кандидат', 'ожидался объект JSON')
+    if response_format == 'random_generator':
+        source = candidate.get('generator')
+        if not isinstance(source, str) or not source.strip():
+            raise error('генератор', 'ожидался исходник в поле generator')
+        try:
+            return source.encode(), 'Случайная выборка малых допустимых входов'
+        except UnicodeError:
+            raise error('генератор', 'исходник не кодируется в UTF-8') from None
     other_format = 'generator' if response_format == 'input' else 'input'
     if other_format in candidate:
         raise error('кандидат', f'поле {other_format} не ожидается в режиме {response_format}')
@@ -356,6 +372,9 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format, focus='ans
             'Выбери допустимую структуру, на которой решение многократно повторяет дорогую операцию, '
             'а эталон обрабатывает её быстрее. Обе программы должны вычислять один математический ответ. '
         )
+    elif focus == 'memory':
+        instructions = ('Сформируй допустимый вход для измерения памяти двух реализаций. '
+                        'Объясни размеры структур данных и ожидаемый ответ. ')
     elif focus == 'resources':
         instructions = (
             'Сформируй один корректный вход по формату и ограничениям задачи. '
@@ -368,8 +387,18 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format, focus='ans
             'Сформируй один корректный вход по формату и ограничениям задачи. '
             'Проверь математическую гипотезу о различии двух алгоритмов на этом входе. '
         )
-    if response_format == 'generator':
+    if focus == 'sampling':
+        response_format = 'random_generator'
+        prompt = json.dumps({'statement': pair.statement, 'hint': hint}, ensure_ascii=False)
+        instructions = ('По условию напиши генератор случайных малых допустимых примеров. '
+                        'Соблюдай все ограничения. Вариируй размеры и значения. Используй модуль random '
+                        'без установки seed: харнесс задаст его перед запуском. Каждый запуск без аргументов '
+                        'и stdin печатает ровно один полный вход. Если определяешь функцию, обязательно вызови её в конце файла. '
+                        'Ответ — JSON с одним полем generator, '
+                        'содержащим исходник Python 3.')
+    elif response_format == 'generator':
         purpose = {
+            'memory': 'Сравни потребление памяти при успешном выполнении эталона. ',
             'timing': 'Обоснуй разницу в объёме вычислений и почему эталон справится. ',
             'resources': 'Эталон должен уложиться в лимиты на этом входе. ',
         }.get(focus, 'Проверяй математическую корректность вывода. ')

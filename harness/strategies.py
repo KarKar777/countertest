@@ -25,7 +25,7 @@ class Strategy:
     def focus(self):
         if self.key == 'review-benchmark':
             return 'timing'
-        return 'answer' if self.kind in ('WA', 'ML') else 'resources'
+        return {'WA': 'answer', 'ML': 'memory'}.get(self.kind, 'resources')
 
     @property
     def label(self):
@@ -84,6 +84,12 @@ POOL = (
              'Сохрани воспроизводимость и ограничения условия, оцени ожидаемый правильный ответ.',
              'generator'),
 )
+
+def sampling(count):
+    return Strategy('sampling', 'WA', 'начальный стресс',
+                    'Сгенерируй разнообразные малые входы по условию.' + STRESS,
+                    'generator', repeat=count)
+
 
 REVIEW = Strategy('review', 'WA', 'находка ревьюера', 'Построй вход, проходящий через строку из находки ревьюера.' + S, weight=3.0)
 REVIEW_MODES = {

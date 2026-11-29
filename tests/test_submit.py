@@ -86,6 +86,16 @@ class SubmitTest(unittest.TestCase):
         self.assertEqual(self.calls()[-1]['members'], {'90-1.in': '2\n', '91-1.in': '3\n'})
         self.assertEqual(len(self.calls()), 2)
 
+    def test_zip_limit_preserves_previous_pairs_and_reports_omissions(self):
+        self.candidate('91-1', b'3')
+        self.submitter().submit()
+        self.candidate('90-1', b'2')
+        with patch('harness.bundle.MAX_UPLOAD_BYTES', 150):
+            result = self.submitter().submit()
+        self.assertEqual(result['reason'], 'already_submitted')
+        self.assertEqual(result['omitted'], ['90-1'])
+        self.assertEqual(len(self.calls()), 1)
+
     def test_only_live_confirmed_candidates_are_sent(self):
         self.candidate('90-1', b'2\n', live=False)
         self.candidate('91-1', b'ok\n')

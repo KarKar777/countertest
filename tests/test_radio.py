@@ -61,6 +61,13 @@ class RadioTest(unittest.TestCase):
         self.assertEqual(radio.judge(encode(line), b'1.000000000000000\n1 2 1\n',
                                      b'0.9999995\n2 1 2\n')[0], 'match')
 
+    def test_match_feedback_distinguishes_valid_colorings(self):
+        for output, expected in [('1 2 1', 'одинаковая раскраска'), ('2 1 2', 'полная замена 1↔2'),
+                                 ('1 1 2', 'другая допустимая раскраска')]:
+            delta, colors = radio.match_difference('1.000000 1 2 1', '0.9999999 ' + output)
+            self.assertAlmostEqual(delta, 1e-7)
+            self.assertEqual(colors, expected)
+
     def test_optimum_matches_brute_force(self):
         rng = random.Random(7)
         for _ in range(300):

@@ -40,6 +40,12 @@ class ProviderFormatTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             parse_completion(completion('BEGIN_INPUT\n1\nEND_INPUT\nBEGIN_INPUT\n2\nEND_INPUT'), 'plain')
 
+    def test_recovers_unambiguous_plain_input_without_predictions(self):
+        data, _ = parse_completion(completion('idea\nBEGIN_INPUT\n  7  \n\nEND_INPUT'), 'plain')
+        self.assertEqual(data, b'  7  \n')
+        with self.assertRaises(ProviderError):
+            parse_completion(completion('BEGIN_INPUT\nA\nEND_INPUT\nBEGIN_INPUT\nB\nEND_INPUT'), 'plain')
+
     def test_extracts_exact_candidate_from_known_wrappers(self):
         expected = (b'  2\n', 'разница')
         self.assertEqual(parse_completion(completion(ANSWER)), expected)

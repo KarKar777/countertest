@@ -37,6 +37,8 @@ def connect(directory):
                     id TEXT PRIMARY KEY, time REAL NOT NULL, reason TEXT NOT NULL
                 )
             ''')
+            connection.execute("""CREATE TABLE IF NOT EXISTS candidate_reviews (
+                id TEXT PRIMARY KEY, status TEXT NOT NULL, reason TEXT NOT NULL)""")
             yield connection
 
 
@@ -57,7 +59,9 @@ def reserve(directory, identifier, pair, data):
             return owner, None
         row = connection.execute('SELECT started, result FROM checks WHERE id = ?', (identifier,)).fetchone()
         previous = json.loads(row['result']) if row['result'] else None
-        retry = previous is not None and previous.get('infrastructure') is True
+        retry = previous is not None and (previous.get('infrastructure') is True or any(
+            previous.get(role, {}).get('stderr') == 'Insufficient search time remaining'
+            for role in ('reference', 'solution')))
         if retry or (previous is None and row['started'] < now - 120):
             if retry:
                 connection.execute('INSERT INTO check_retries(id, started, result) VALUES (?, ?, ?)',
@@ -69,10 +73,23 @@ def reserve(directory, identifier, pair, data):
         return None, previous if previous is not None else {'id': identifier, 'pair': pair, 'verdict': 'running'}
 
 
-def save(directory, identifier, owner, result):
+def save(directory, identifier, owner, result, event=None):
     with connect(directory) as connection:
-        connection.execute('UPDATE checks SET result = ? WHERE id = ? AND owner = ?',
-                           (json.dumps(result, ensure_ascii=False), identifier, owner))
+        saved = connection.execute('UPDATE checks SET result = ? WHERE id = ? AND owner = ?',
+                           (json.dumps(result, ensure_ascii=False), identifier, owner)).rowcount
+        if saved and event is not None and result['verdict'] == 'candidate':
+            connection.execute("INSERT OR IGNORE INTO candidate_reviews VALUES (?, 'pending_review', '')",
+                               (identifier,))
+            payload = {**event, 'id': identifier, 'verdict': 'candidate', 'hypothesis': result['hypothesis']}
+            connection.execute('INSERT INTO provider_events(time,pair,result) VALUES (?,?,?)',
+                               (time(), result['pair'], json.dumps(payload, ensure_ascii=False)))
+
+
+def record_decision(directory, identifier, status, reason):
+    with connect(directory) as db:
+        db.execute('INSERT OR REPLACE INTO candidate_reviews VALUES (?,?,?)', (identifier, status, reason))
+        if status == 'rejected':
+            db.execute('INSERT OR IGNORE INTO check_rejections VALUES (?,?,?)', (identifier, time(), reason))
 
 
 def provider_event(directory, result):

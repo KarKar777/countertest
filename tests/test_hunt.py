@@ -51,7 +51,7 @@ class HuntTest(unittest.TestCase):
         args.state.mkdir(parents=True, exist_ok=True)
         out = io.StringIO()
         with patch('harness.provider.generate', generate or self.fake_generate), \
-                patch('harness.provider.ask_json', ask or (lambda *a, **k: {'valid': True, 'reason': 'n в [1, 10]'})), \
+                patch('harness.provider.ask_json', ask or (lambda *a, **k: {'valid': True, 'reference_correct': True, 'solution_correct': False, 'reason': 'n в [1, 10]'})), \
                 redirect_stdout(out):
             code = hunt.Hunt(args).run()
         return code, out.getvalue()
@@ -61,6 +61,45 @@ class HuntTest(unittest.TestCase):
         if response_format == 'generator':
             return b'print(3)', 'генератор печатает 3'
         return b'5\n', 'n=5: ответ 10, решение даст 6'
+
+    def test_random_prepass_before_review_and_observed_feedback(self):
+        calls = []
+        def generate(pair, mock, timeout, budget, hint, fmt, **options):
+            calls.append((options['focus'], hint))
+            if options['focus'] == 'sampling':
+                self.assertEqual(fmt, 'generator')
+                return b'import random\nprint(random.randint(1, 10))', 'random integers'
+            return b'5\n', 'next hypothesis'
+        def review(*args):
+            calls.append(('review', ''))
+            return []
+        with patch.object(provider, 'review', side_effect=review):
+            code, output = self.run_hunt('2-1', '--wa-only', '--workers', '2', '--stress-tests', '5',
+                                         '--attempts', '2', generate=generate, review=True)
+        self.assertEqual(code, 0)
+        self.assertEqual([kind for kind, _ in calls], ['sampling', 'review', 'answer'])
+        self.assertIn('Фактические ответы', calls[-1][1])
+        rows = (self.root / 'campaign/hunt/attempts.jsonl').read_text().splitlines()
+        first = json.loads(rows[0])
+        self.assertEqual(first['stress_counts'], {'match': 5})
+        self.assertGreater(first['fresh_inputs'], 1)
+        self.assertIn('стресс: 5 тестов', output)
+
+    def test_empty_stress_generator_gets_one_repair_before_review(self):
+        calls = []
+        def generate(pair, mock, timeout, budget, hint, fmt, **options):
+            calls.append((options['focus'], hint))
+            if len(calls) == 1:
+                return b'def main(): print(3)', 'synthetic broken generator'
+            return b'print(6)', 'synthetic fixed generator'
+        code, output = self.run_hunt('1-1', '--wa-only', '--stress-tests', '12',
+                                     '--attempts', '2', generate=generate)
+        self.assertEqual(code, 0)
+        self.assertEqual([kind for kind, _ in calls], ['sampling', 'sampling'])
+        self.assertIn('пустой stdout', calls[1][1])
+        self.assertIn('ПОДТВЕРЖДЁН', output)
+        row = json.loads((self.root / 'campaign/hunt/attempts.jsonl').read_text().splitlines()[-1])
+        self.assertEqual(row['variants'], 1)
 
     def test_first_finding_then_match_feedback_and_coverage(self):
         calls = []
@@ -93,6 +132,32 @@ class HuntTest(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(calls[0][:2], ('generator', focus))
                 self.assertIn('Строка 1: проверь размер', calls[0][2])
+
+    def test_pivot_after_match_is_stable_across_rate_limit_retries(self):
+        calls = []
+        def generate(pair, mock, timeout, budget, hint, fmt, **options):
+            calls.append(hint)
+            if len(calls) in (2, 3):
+                raise provider.ProviderError('HTTP 429')
+            return b'3', 'synthetic equality'
+        with patch('harness.hunt.RATE_LIMIT_PAUSE', (0,)):
+            self.run_hunt('2-1', '--workers', '1', '--wa-only', '--attempts', '2', generate=generate)
+        self.assertEqual(len(calls), 4)
+        self.assertIn('Сменить гипотезу', calls[1])
+        self.assertEqual(calls[1:], [calls[1]] * 3)
+
+    def test_plan_first_changes_wa_request(self):
+        calls = []
+        def generate(pair, mock, timeout, max_tokens, hint, response_format, **options):
+            calls.append((max_tokens, hint, response_format))
+            return self.fake_generate(pair, mock, timeout, max_tokens, hint, response_format)
+        finding = {'line': 1, 'explanation': 'compare outputs', 'fix': 'check formula'}
+        with patch.object(provider, 'review', return_value=[finding]):
+            self.run_hunt('1-1', '--attempts', '1', '--plan-first', generate=generate, review=True)
+        self.assertEqual(len(calls), 1)
+        budget, hint, response_format = calls[0]
+        self.assertEqual((budget, response_format), (8192, 'plain'))
+        self.assertIn('сравни два допустимых', hint)
 
     def test_compile_error_skips_model(self):
         with ZipFile(self.archive, 'a') as archive:
@@ -137,6 +202,49 @@ class HuntTest(unittest.TestCase):
                     code, text = self.run_hunt('1-1', '--submit', '--submit-interval', '0', '--attempts', '2',
                                                '--workers', '1')
                 self.assertIn(expected, text)
+
+    def test_resume_pending_upload_then_replace_after_judgment(self):
+        self.client.write_text(
+            'import json, sys, zipfile\n'
+            'from pathlib import Path\n'
+            'if sys.argv[1] == "submit":\n'
+            '    with zipfile.ZipFile(sys.argv[2]) as z: n = z.read("1-1.in").strip().decode()\n'
+            '    with Path("uploads").open("a") as f: print(n, file=f)\n'
+            '    print(json.dumps({"submission_id":"sub_" + n}))\n'
+            'else:\n'
+            '    verdict = "HACKED" if sys.argv[2] == "sub_6" else "NOT_HACKED"\n'
+            '    print(json.dumps({"state":"DONE","results":{"1-1":[verdict]}}))\n')
+        args = ('1-1', '--submit', '--wa-only', '--workers', '1', '--attempts', '1', '--submit-interval', '0')
+        poll = hunt.Hunt.poll_verdicts
+        def interrupt_after_upload(engine, states):
+            if engine.watching:
+                raise InterruptedError('synthetic stop after upload')
+            poll(engine, states)
+        with patch.object(hunt.Hunt, 'poll_verdicts', interrupt_after_upload), self.assertRaises(InterruptedError):
+            self.run_hunt(*args)
+        code, log = self.run_hunt(*args, generate=lambda *a, **kw: (b'6\n', 'second input'))
+        self.assertEqual(code, 0)
+        self.assertIn('вход отклонён', log)
+        self.assertIn('ДЖАДЖ: HACKED', log)
+        self.assertEqual((self.root / 'uploads').read_text().splitlines(), ['5', '6'])
+
+    def test_resume_after_candidate_commit_before_confirmation(self):
+        with patch.object(hunt, 'confirm', side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.run_hunt('1-1', '--wa-only', '--attempts', '1')
+        code, log = self.run_hunt('1-1', generate=lambda *a, **kw: self.fail('generation repeated'))
+        self.assertEqual(code, 0)
+        self.assertIn('перепроверка кандидата: confirmed', log)
+
+    def test_alternative_solution_and_validator_unavailable(self):
+        def unavailable(*args, **kwargs):
+            raise provider.ProviderError('HTTP 429')
+        code, log = self.run_hunt('1-1', '--attempts', '1', ask=unavailable)
+        self.assertIn('ожидает проверки', log)
+        def review(instructions, content, **kwargs):
+            self.assertEqual(json.loads(content)['outputs'], {'reference': '10\n', 'solution': '6\n'})
+            return {'valid': True, 'solution_correct': True, 'reason': 'both allowed'}
+        self.run_hunt('1-1', '--attempts', '1', ask=review)
+        self.assertFalse((self.root / 'campaign/review-hunt.json').exists())
 
     def test_task_number_selects_all_its_pairs(self):
         code, text = self.run_hunt('1', '--attempts', '1')
@@ -230,8 +338,12 @@ class StressTest(unittest.TestCase):
             {'verdict': 'invalid_input', 'reason': 'нарушен диапазон'},
             {'verdict': 'invalid_input', 'reason': 'лишние числа'},
         ]
-        with patch.object(hunt, 'run_generator', return_value=b'1'), patch.object(hunt, 'check', side_effect=checks):
-            _, result, variants = hunt.stress_run(None, 'print(1)', 3, None, 'fixture')
+        with tempfile.TemporaryDirectory() as tmp, patch.object(hunt, 'run_generator', return_value=b'1'), patch.object(hunt, 'check', side_effect=checks):
+            archive = Path(tmp) / 'demo.zip'
+            make_archive(archive)
+            for i, row in enumerate(checks):
+                row['id'] = str(i)
+            _, result, variants = hunt.stress_run(Archive(archive).pair('2-1'), 'print(1)', 3, Path(tmp), 'fixture')
         self.assertEqual(variants, 3)
         self.assertEqual(result['verdict'], 'invalid_input')
         self.assertIn('с совпадением 0', result['reason'])

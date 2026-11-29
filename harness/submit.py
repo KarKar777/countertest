@@ -13,6 +13,7 @@ the last successful submission and the minimum interval has passed.
 import argparse
 from contextlib import closing
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import time
 import uuid
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 from . import auto_review, bundle, collect, history
 from .pack import load_reviews
@@ -60,7 +62,32 @@ class Submitter:
         db.execute('''CREATE TABLE IF NOT EXISTS submissions (
             id INTEGER PRIMARY KEY, time REAL NOT NULL, zip_sha256 TEXT NOT NULL,
             checks TEXT NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL)''')
+        db.execute("""CREATE TABLE IF NOT EXISTS judge_results (
+            submission_id TEXT PRIMARY KEY, result TEXT NOT NULL)""")
         return db
+
+    def verdicts(self):
+        with closing(self._db()) as db:
+            return [json.loads(raw) for raw, in db.execute('SELECT result FROM judge_results')]
+
+    def unresolved(self):
+        with closing(self._db()) as db:
+            done = {row[0] for row in db.execute('SELECT submission_id FROM judge_results')}
+            rows = db.execute("SELECT detail, checks FROM submissions WHERE status='submitted'")
+            pending = {}
+            for detail, checks in rows:
+                try:
+                    identifier = json.loads(detail)['submission_id']
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if identifier and identifier not in done:
+                    pending[identifier] = [identifier, dict(json.loads(checks)), 0]
+            return list(pending.values())
+
+    def resolve(self, identifier, answer):
+        with closing(self._db()) as db, db:
+            db.execute('INSERT OR REPLACE INTO judge_results VALUES (?,?)',
+                       (identifier, json.dumps(answer, ensure_ascii=False)))
 
     def manifest(self):
         """Entries confirmed the same way as ./run.sh bundle, plus validated crash/timeout cases.
@@ -99,14 +126,47 @@ class Submitter:
         return db.execute("SELECT time, checks FROM submissions WHERE status='submitted' "
                           'ORDER BY id DESC LIMIT 1').fetchone()
 
+    def fit_cumulative(self, entries, last):
+        """Preserve previous pair coverage; measure the exact standalone ZIP member overhead."""
+        uri = self.history.resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            raw_sizes = [db.execute('SELECT length(input) FROM checks WHERE id=?',
+                                    (entry['id'],)).fetchone()[0] for entry in entries]
+            # zlib's worst-case output plus local/central headers for a short numeric pair ID.
+            if 22 + sum(n + n // 1000 + 150 + 2 * len(e['pair'])
+                        for n, e in zip(raw_sizes, entries)) <= bundle.MAX_UPLOAD_BYTES:
+                return entries
+            previous = dict(json.loads(last[1])) if last else {}
+            weights = []
+            for entry in entries:
+                data, = db.execute('SELECT input FROM checks WHERE id=?', (entry['id'],)).fetchone()
+                stream = io.BytesIO()
+                with ZipFile(stream, 'w') as z:
+                    z.writestr(ZipInfo(entry['pair'] + '.in'), data, compress_type=ZIP_DEFLATED)
+                weights.append((entry['pair'] not in previous, stream.tell() - 22, entry))
+        selected, size = [], 22
+        for fresh, weight, entry in sorted(weights, key=lambda item: (item[0], item[1], item[2]['pair'])):
+            if size + weight <= bundle.MAX_UPLOAD_BYTES:
+                selected.append(entry)
+                size += weight
+            elif not fresh:
+                raise ValueError(f"Накопительный ZIP превышает лимит при добавлении прежней пары {entry['pair']}")
+            else:
+                self.omitted.append(entry['pair'])
+        return selected
+
     def pending(self):
         """(entries, reason) — entries is None when there is nothing new to send."""
+        self.omitted = []
         entries = self.manifest()
         if not entries:
             return None, 'no_candidates'
-        checks = json.dumps(sorted((e['pair'], e['id']) for e in entries))
         with closing(self._db()) as db:
             last = self._last(db)
+        entries = self.fit_cumulative(entries, last)
+        if not entries:
+            raise ValueError('В лимит ZIP не помещаются пары: ' + ', '.join(self.omitted))
+        checks = json.dumps(sorted((e['pair'], e['id']) for e in entries))
         if last is not None and last[1] == checks:
             return None, 'already_submitted'
         return entries, checks
@@ -120,7 +180,7 @@ class Submitter:
     def submit(self, *, wait=False):
         entries, checks = self.pending()
         if entries is None:
-            return {'status': 'skipped', 'reason': checks}
+            return {'status': 'skipped', 'reason': checks, 'omitted': self.omitted}
         delay = self.wait_seconds()
         if delay > 0 and not self.dry_run:
             if not wait:
@@ -144,7 +204,7 @@ class Submitter:
                                    cwd=self.client.resolve().parent, capture_output=True, text=True,
                                    timeout=CLIENT_TIMEOUT)
             status = 'submitted' if child.returncode == 0 else 'client_error'
-            detail = (child.stdout[-2000:] + child.stderr[-2000:]).strip()
+            detail = (child.stdout if status == 'submitted' else child.stdout[-2000:] + child.stderr[-2000:]).strip()
         except (OSError, subprocess.TimeoutExpired) as error:
             status, detail = 'client_error', f'{type(error).__name__}: {error}'
         with closing(self._db()) as db, db:
@@ -156,7 +216,7 @@ class Submitter:
         except (ValueError, AttributeError, NameError):
             pass
         return {'status': status, 'zip': str(archive), 'pairs': pairs, 'bytes': size, 'client': detail[-500:],
-                'ids': {e['pair']: e['id'] for e in entries}, 'submission_id': submission_id}
+                'ids': {e['pair']: e['id'] for e in entries}, 'submission_id': submission_id, 'omitted': self.omitted}
 
 
 def add_arguments(parser, prefix=''):

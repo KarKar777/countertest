@@ -125,6 +125,19 @@ def assess(points, optimum, output):
     return 'ok', f'Мощность {power:.12f} в допуске, раскраска корректна'
 
 
+def match_difference(reference, solution):
+    """Describe outputs already accepted by the semantic judge."""
+    ref_power, *ref_colors = reference.split()
+    sol_power, *sol_colors = solution.split()
+    if ref_colors == sol_colors:
+        colors = 'одинаковая раскраска'
+    elif all(a != b for a, b in zip(ref_colors, sol_colors)):
+        colors = 'полная замена 1↔2'
+    else:
+        colors = 'другая допустимая раскраска'
+    return abs(float(ref_power) - float(sol_power)), colors
+
+
 def judge(data, reference, candidate):
     try:
         points = parse_input(data)

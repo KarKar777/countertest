@@ -35,7 +35,7 @@ def write_candidate(path, data):
     pending.replace(path)
 
 
-def check(pair, data, state, semantics, hypothesis, sandbox=None):
+def check(pair, data, state, semantics, hypothesis, sandbox=None, event=None):
     if len(data) > INPUT_LIMIT:
         raise ValueError('Вход превышает 15 МиБ')
     settings = {'runner': runner.VERSION, 'checker': checker.VERSION,
@@ -55,7 +55,7 @@ def check(pair, data, state, semantics, hypothesis, sandbox=None):
         result['team_update'] = ' / '.join(
             (pair.id, 'указать участника', verdict, hypothesis or 'указать гипотезу',
              fields.get('candidate') or reason, 'указать полезный приём'))
-        history.save(state, identifier, owner, result)
+        history.save(state, identifier, owner, result, event)
         return {**result, **history.statistics(state)}
 
     validator = checker.VALIDATORS.get(sha256(pair.statement.encode()).hexdigest())
@@ -96,12 +96,12 @@ def check(pair, data, state, semantics, hypothesis, sandbox=None):
     return done(verdict, reason)
 
 
-def run_generator(source):
+def run_generator(source, sandbox=None):
     # Qwen sometimes puts a complete one-integer input in the generator field.
     if re.fullmatch(rb'[+-]?[0-9]+(?:\r?\n)?', source):
         return source if source.endswith(b'\n') else source + b'\n'
     try:
-        result = runner.Sandbox().run(source, 'py', b'', 5, 256, output_limit=INPUT_LIMIT + 1)
+        result = (sandbox or runner.Sandbox()).run(source, 'py', b'', 5, 256, output_limit=INPUT_LIMIT + 1)
     except OSError:
         raise runner.Unavailable('Среда запуска генератора недоступна') from None
     if result.status != 'ok':

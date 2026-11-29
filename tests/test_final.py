@@ -37,13 +37,16 @@ class FinalTest(unittest.TestCase):
             with self.subTest(tasks=tasks), patch.dict(os.environ, HACK_TOKEN='synthetic'), \
                     patch.object(final, 'run_until', side_effect=[None, 0] * (minutes // 6)) as run:
                 started = time.monotonic()
-                self.assertEqual(final.main([str(self.archive), *tasks, '--state', str(self.root)]), 0)
+                mode = ['--plan-first'] if tasks == ['8-2'] else []
+                self.assertEqual(final.main([str(self.archive), *tasks, '--state', str(self.root), *mode]), 0)
                 calls = run.call_args_list
                 chosen = []
                 for search, send in zip(calls[::2], calls[1::2]):
                     command, cutoff, _ = search.args
                     chosen.extend(command[3:command.index('--archive')])
                     self.assertIn('--submit', command)
+                    self.assertEqual(command[command.index('--stress-tests') + 1], '40')
+                    self.assertEqual('--plan-first' in command, bool(mode))
                     self.assertEqual(send.args[0][2], 'harness.submit')
                     self.assertLessEqual(send.args[1] - started, 360)
                     self.assertEqual(send.args[1] - cutoff, final.SUBMISSION_RESERVE)
@@ -73,7 +76,7 @@ class FinalTest(unittest.TestCase):
                          "provider.review = lambda *a, **k: []; "
                          "provider.generate = lambda *a, **k: "
                          "(b'print(5)' if a[5]=='generator' else b'5\\n', 'n=5'); "
-                         "provider.ask_json = lambda *a, **k: {'valid': True, 'reason': 'integer'}; "
+                         "provider.ask_json = lambda *a, **k: {'valid': True, 'reference_correct': True, 'solution_correct': False, 'reason': 'integer'}; "
                          "raise SystemExit(hunt.main())")
                 command = [sys.executable, '-c', setup, *command[3:]]
             return real_run(command, deadline, env)

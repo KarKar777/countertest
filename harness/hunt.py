@@ -6,7 +6,7 @@
 
 Pipeline for one pair:
   1. reviewer agent (once per pair, cached): static review of the solution -> suspicious lines;
-  2. generator agent: a weighted random strategy from harness/strategies.py (WA/TL/RE),
+  2. generator agent: a weighted random strategy from harness/strategies.py (WA/TL/RE/ML),
      the reviewer's finding when chosen, and a digest of previous attempts;
   3. local check: reference vs solution in the sandbox, then output checkers;
   4. confirmation: auto_review recomputes the answer for known statements; a crash or
@@ -34,7 +34,7 @@ import threading
 import time
 import fcntl
 
-from . import auto_review, checker, history, provider, runner, strategies
+from . import array_profile, auto_review, checker, history, provider, runner, strategies
 from .__main__ import GeneratorDeadline, check, run_generator
 from .examples import DATA, PROJECT
 from .final import run_initial_sampling
@@ -49,7 +49,7 @@ RATE_LIMIT_PAUSE = (10, 15, 20, 30)
 STATUS_EVERY = 60
 HACKED_REFRESH = 300
 SMALL_INPUT = 300
-REVIEW_CACHE_VERSION = 2
+REVIEW_CACHE_VERSION = 3
 
 
 class Fatal(RuntimeError):
@@ -206,19 +206,26 @@ class Gate:
 # ---------------------------------------------------------------- agents
 
 def review_agent(pair, args):
+    if args.focus == 'TL' and not args.wa_only:
+        hint = ('Разбери время работы решения. Найди дорогую операцию, число вызовов и условия '
+                'раннего выхода. Укажи, как допустимыми значениями сохранить дорогую ветвь на многих шагах. '
+                'При разбиении учти выбор среди равных опор, при обходе дерева — число посещённых ветвей. '
+                'В explanation назови конкретное свойство данных, почему оно сохраняется и почему эталон '
+                'успеет. Для каждой из максимум трёх находок укажи строку и test_mode benchmark.')
+    else:
+        hint = ('Сравни решение с условием и эталоном. Ищи сначала проверяемые причины '
+                'неправильного ответа: жёсткие границы поиска и перебора, округление с учётом '
+                'допуска, восстановление ответа из промежуточного состояния. '
+                'Для возможного TL укажи дорогую операцию, число её вызовов и свойство данных, '
+                'при котором ранний выход не срабатывает. Для такой находки выбери benchmark. '
+                'Для каждой из максимум трёх находок назови строку и в explanation укажи '
+                'первое расхождение вычислений, свойство допустимого входа и прогноз результата. '
+                'Укажи test_mode: input для маленького случая, generator если нужна '
+                'строго заданная большая структура, '
+                'benchmark для сравнения времени вычислений. Разные допустимые ответы '
+                'считай эквивалентными. Возвращай разные гипотезы без повторов.')
     try:
-        findings = provider.review(pair, False, min(args.timeout, 120), 2048,
-                                   'Сравни решение с условием и эталоном. Ищи сначала проверяемые причины '
-                                   'неправильного ответа: жёсткие границы поиска и перебора, округление с учётом '
-                                   'допуска, восстановление ответа из промежуточного состояния. '
-                                   'Отдельно оцени, на какой допустимой структуре решение делает существенно '
-                                   'больше вычислений, чем эталон. '
-                                   'Для каждой из максимум трёх находок назови строку и в explanation укажи '
-                                   'первое расхождение вычислений, свойство допустимого входа и прогноз результата. '
-                                   'Укажи test_mode: input для маленького случая, generator если нужна '
-                                   'строго заданная большая структура, '
-                                   'benchmark для сравнения времени вычислений. Разные допустимые ответы '
-                                   'считай эквивалентными. Возвращай разные гипотезы без повторов.')
+        findings = provider.review(pair, False, min(args.timeout, 120), 2048, hint)
     except provider.ProviderError as error:
         return [], str(error)
     return [f for f in findings if isinstance(f, dict)][:6], ''
@@ -294,7 +301,8 @@ def build_hint(state, strategy, custom):
     parts = [strategy.prompt]
     if custom:
         parts.append(custom)
-    parts.append('Не повторяй примеры условия. Пиши кратко.')
+    parts.append('В гипотезе назови один участок кода и свойство допустимого входа, которое его проверяет. '
+                 'Учитывай гарантии структуры и сумму размеров. Пиши кратко, используй свой пример.')
     tried = list(dict.fromkeys(e['input'] for e in state.log
                               if e['verdict'] == 'match' and e.get('input')))[-8:]
     if tried:
@@ -311,13 +319,13 @@ def build_hint(state, strategy, custom):
         if entry.get('timing'):
             idea += f' Время: {entry["timing"]}.'
         if entry['verdict'] == 'match':
-            idea += ' Проверь, выполнилось ли условие расхождения.'
+            idea += ' Проверь, достигнута ли нужная ветвь и где сработал ранний выход.'
         elif entry['verdict'] == 'invalid_input':
             idea += ' Исправь указанное нарушение формата или ограничений.'
         ideas.append(idea)
     if ideas:
         parts.append('Не сработало: ' + ' | '.join(ideas))
-    if strategy.kind in ('TL', 'ML') and state.best_timing:
+    if strategy.kind == 'TL' and state.best_timing:
         # Hill-climb the worst case instead of starting from scratch every time.
         parts.append(f'Самый медленный для решения вход пока: {state.best_timing}. Лимит '
                      f'{state.pair.cpu_seconds:g} с. Измени структуру так, чтобы решение работало ещё дольше '
@@ -412,14 +420,18 @@ def stress_run(pair, source, repeat, campaign, hypothesis, sandbox=None, event=N
 def attempt_job(state, strategy, custom, args, gate, campaign):
     pair = state.pair
     sampling = strategy.key == 'sampling'
+    profile = args.array_profile
+    profile_seed = args.seed if args.seed is not None else 0
     specified = args.wa_only and args.hint_mode == 'generator' and custom and strategy.key == 'review-generator'
-    if specified:
+    if profile:
+        hint = ' '.join(filter(None, (custom, array_profile.instruction(profile, profile_seed))))
+    elif specified:
         hint = custom
     elif sampling:
         hint = strategy.prompt
     else:
         hint = build_hint(state, strategy, custom)
-    display_hint = custom if specified else shown_hint(state, strategy, custom)
+    display_hint = hint if specified or profile else shown_hint(state, strategy, custom)
     if sampling and state.sampling_error:
         hint += f' Исправь ошибку предыдущего генератора: {state.sampling_error}. Проверь точку входа и печать.'
     event = {'pair': pair.id, 'mock': False, 'hint': hint, 'strategy': strategy.key,
@@ -439,6 +451,8 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
                  'Если предсказываешь WA, оцени отклонение от оптимума или укажи конфликтующую пару '
                  'одноцветных вышек. Смена меток частот сама по себе допустима.')
     event['hint'] = hint
+    if profile:
+        event.update(array_profile=profile, profile_seed=profile_seed)
     event['plan_first'] = plan_first
     started = time.monotonic()
     generator_source = ''
@@ -451,7 +465,7 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
             started = time.monotonic()
 
             focus = 'sampling' if sampling else strategy.focus
-            if specified:
+            if specified or profile:
                 focus = 'specified_input'
 
             def generate(budget):
@@ -479,10 +493,29 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
             event['fresh_inputs'] = result['_fresh']
             result = {**result, '_variants': variants}
         else:
-            if strategy.response_format == 'generator':
+            if profile:
+                try:
+                    data = run_generator(data)
+                    event['profile_summary'] = array_profile.validate(profile, profile_seed, data)
+                except GeneratorDeadline:
+                    raise
+                except (ValueError, provider.ProviderError) as error:
+                    reason = str(error)
+                    history.provider_event(campaign, {**event, 'verdict': 'profile_mismatch', 'reason': reason})
+                    print(f'{pair.id}: профиль не совпал — {reason} Запрашиваю исправление.', flush=True)
+                    hint += f' Исправь генератор. Проверка его stdout: {reason}'
+                    event.update(hint=hint, profile_repair=reason)
+                    with gate:
+                        source, hypothesis = generate(max_tokens)
+                    gate.ok()
+                    generator_source = source.decode()
+                    event['generator'] = generator_source
+                    data = run_generator(source)
+                    event['profile_summary'] = array_profile.validate(profile, profile_seed, data)
+            elif strategy.response_format == 'generator':
                 data = run_generator(data)
             result = check(pair, data, campaign, True, hypothesis, sandbox=state.prepared, event=event)
-            if result.get('duplicate') and not sampling:
+            if result.get('duplicate') and not sampling and not profile:
                 # Ask once more within the same attempt instead of burning it on a repeat.
                 event['duplicate_retry'] = describe_input(data)[:200]
                 retry_hint = (hint + f' Вход {describe_input(data)[:200]!r} уже проверен и не сломал решение — '
@@ -598,6 +631,9 @@ class Hunt:
         if unknown:
             raise ValueError('В архиве нет пар: ' + ', '.join(unknown))
         states = {key: PairState(self.archive.pair(key), custom=list(self.args.hint)) for key in wanted}
+        if self.args.array_profile and any(sha256(s.pair.statement.encode()).hexdigest()
+                                           != auto_review.INTERVAL_STATEMENT for s in states.values()):
+            raise ValueError('--array-profile применим к задаче об интересных отрезках')
         confirmed = {e['pair'] for e in Submitter(self.args.archive, self.campaign, dry_run=True).manifest()}
         for key, state in states.items():
             if key in confirmed:
@@ -736,9 +772,14 @@ class Hunt:
                 custom = state.custom.pop(0)
                 mode = self.args.hint_mode or ('benchmark' if self.args.focus == 'TL' else 'input')
                 strategy = strategies.REVIEW_MODES[mode]
+                if not self.args.wa_only and mode != 'benchmark' and self.args.focus in ('TL', 'ML', 'RE'):
+                    strategy = strategies.Strategy('custom-' + mode, self.args.focus, 'подсказка команды',
+                                                   'Проверь указанное свойство входа.', strategy.response_format)
                 if self.args.wa_only and strategy.kind != 'WA':
                     strategy = strategies.REVIEW
-            elif state.review_hints and not pivot:
+            elif not self.args.focus and not self.args.wa_only:
+                strategy, custom = strategies.automatic_strategy(state.pair, self.rng, state.review_hints, state.recent)
+            elif state.review_hints and (not pivot or self.args.focus == 'TL' and not self.args.wa_only):
                 strategy, custom = state.review_hints.pop(0)
                 if self.args.wa_only:
                     strategy = strategies.REVIEW
@@ -750,7 +791,11 @@ class Hunt:
                     strategy = self.rng.choice(fresh or pool)
                 else:
                     strategy = strategies.choose(state.pair, self.rng, (), state.recent, self.args.focus)
-            if pivot:
+            if pivot and strategy.kind == 'TL':
+                custom = (f'{custom or strategy.prompt} Прошлый вход дал верный ответ за отведённое время. '
+                          'По его конструкции проверь частоту дорогой операции и момент отсечения. '
+                          'Выбери изменение структуры, которое увеличит число операций.')
+            elif pivot:
                 custom = (f'{custom or strategy.prompt} Сменить гипотезу: предыдущее предсказание '
                           f'{last.get("hypothesis", "")[:320]} проверено на входе {last["input"]!r}. '
                           f'Наблюдение: {last["observed"]}. Чекер: {last.get("reason", "")[:240]}. '
@@ -845,7 +890,10 @@ class Hunt:
 
     def review_job(self, state):
         started = time.monotonic()
-        digest = history.check_id(state.pair, b'', {'review_version': REVIEW_CACHE_VERSION})[:12]
+        settings = {'review_version': REVIEW_CACHE_VERSION}
+        if self.args.focus == 'TL' and not self.args.wa_only:
+            settings['focus'] = 'TL'
+        digest = history.check_id(state.pair, b'', settings)[:12]
         cache = self.campaign / 'hunt' / f'review-{state.pair.id}-{digest}.json'
         if cache.is_file():
             return Outcome('review', state.pair.id, findings=json.loads(cache.read_text(encoding='utf-8')),
@@ -874,7 +922,8 @@ class Hunt:
                 return                                    # rate limited: review again later
             state.findings = outcome.findings
             for finding in outcome.findings:
-                strategy = strategies.REVIEW_MODES.get(finding.get('test_mode'), strategies.REVIEW)
+                mode = 'benchmark' if self.args.focus == 'TL' and not self.args.wa_only else finding.get('test_mode')
+                strategy = strategies.REVIEW_MODES.get(mode, strategies.REVIEW)
                 state.review_hints.append((strategy, f'Строка {finding["line"]}: {finding["explanation"]}'))
             what = f'{len(outcome.findings)} подозрительных мест' if outcome.findings else 'замечаний нет'
             extra = f' ({outcome.reason})' if outcome.reason else ''
@@ -1089,8 +1138,10 @@ def parser():
     root.add_argument('--wa-only', action='store_true', help='проверять математические ответы на малых входах')
     root.add_argument('--plan-first', action='store_true', help='сравнить два случая перед генерацией WA, до 8192 токенов')
     root.add_argument('--minutes', type=float, default=0, help='общий лимит времени, 0 — без лимита')
-    root.add_argument('--focus', choices=strategies.KINDS, help='искать в основном WA, TL или RE')
+    root.add_argument('--focus', choices=strategies.KINDS, help='искать в основном WA, TL, RE или ML')
     root.add_argument('--hint', action='append', default=[], help='своя подсказка; используется первой, можно несколько')
+    root.add_argument('--array-profile', choices=array_profile.PROFILES,
+                      help='один проверяемый профиль задачи об отрезках: 32 массива по 4096, seed из --seed')
     root.add_argument('--hint-mode', choices=strategies.REVIEW_MODES,
                       help='тип входа для своих подсказок: один вход, генератор, серия или замер')
     root.add_argument('--temperature', type=float, default=0.8, help='разнообразие ответов Qwen (по умолчанию 0.8)')
@@ -1112,7 +1163,7 @@ def run_phases(args, argv):
     deadline = min(float(os.environ.get('HARNESS_SEARCH_DEADLINE', 'inf')),
                    started + args.minutes * 60 if args.minutes else math.inf)
     code = 0
-    if os.environ.get('HARNESS_FINAL_PHASE') != 'hypotheses':
+    if not args.array_profile and os.environ.get('HARNESS_FINAL_PHASE') != 'hypotheses' and (args.focus != 'TL' or args.wa_only):
         code = run_initial_sampling(argv, deadline, os.environ)
         if code == 130:
             return code
@@ -1131,6 +1182,11 @@ def main(argv=None):
     if args.strategies:
         print(strategies.describe_pool())
         return 0
+    if args.array_profile:
+        if len(args.hint) > 1 or args.hint_mode not in (None, 'generator'):
+            parser().error('--array-profile принимает одну подсказку в режиме generator')
+        args.hint = args.hint or ['Проверь воспроизводимую выборку.']
+        args.hint_mode, args.attempts, args.no_review = 'generator', 1, True
     if not 1 <= args.workers <= 32 or not 0 <= args.attempts <= 1000:
         parser().error('--workers 1–32, --attempts 0–1000 (0 — без лимита)')
     args.archive, args.state = Path(args.archive), Path(args.state).resolve()

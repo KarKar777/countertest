@@ -14,7 +14,7 @@ import re
 @dataclass(frozen=True)
 class Strategy:
     key: str
-    kind: str          # WA (wrong answer), TL (time limit), RE (runtime error)
+    kind: str          # WA (wrong answer), TL (time limit), RE (runtime error), ML (memory limit)
     title: str         # short label for the terminal
     prompt: str
     response_format: str = 'input'
@@ -23,9 +23,7 @@ class Strategy:
 
     @property
     def focus(self):
-        if self.key == 'review-benchmark':
-            return 'timing'
-        return {'WA': 'answer', 'ML': 'memory'}.get(self.kind, 'resources')
+        return {'WA': 'answer', 'TL': 'timing', 'RE': 'resources', 'ML': 'memory'}[self.kind]
 
     @property
     def label(self):
@@ -43,45 +41,69 @@ PACK = ('Если формат допускает несколько набор�
 
 POOL = (
     # Wrong answer, small inputs.
-    Strategy('min', 'WA', 'минимум', 'Минимальный допустимый случай: наименьшие размеры, нули, единицы.' + S),
+    Strategy('min', 'WA', 'минимум', 'Сравни пустой объект и минимальный непустой, если оба допустимы. Уточни точные токены ожидаемого вывода.' + S),
     Strategy('equal', 'WA', 'равные', 'Много равных значений или ключей: строгие и нестрогие сравнения.' + S),
     Strategy('order', 'WA', 'порядок', 'Отсортированный, обратный или пилообразный порядок данных.' + S),
     Strategy('bounds', 'WA', 'границы', 'Значения на границах диапазонов: минимум, максимум, ноль, отрицательные.' + S),
     Strategy('off-by-one', 'WA', '±1', 'Ошибка на единицу: границы циклов, < против <=, первый и последний элемент.' + S),
     Strategy('degenerate', 'WA', 'вырожденный', 'Вырожденная структура: один элемент, цепочка, звезда, всё на одной прямой.' + S),
-    Strategy('multitest', 'WA', 'мультитест', 'Несколько наборов подряд: решение может не сбрасывать состояние.' + S),
+    Strategy('multitest', 'WA', 'мультитест', 'Если формат допускает мультитест, выбери B с известным ответом. Перед ним поставь A, заполняющий состояние, которое B читает до перезаписи.' + S),
     Strategy('assumption', 'WA', 'допущение', 'Допустимый случай, ломающий допущение решения о входе.' + S),
     Strategy('diff', 'WA', 'код vs эталон', 'Найди ветку, где код решения расходится с эталоном, и попади в неё.' + S, weight=2.0),
     Strategy('trace', 'WA', 'прогон', 'Мысленно прогони оба кода на трёх крошечных входах и верни тот, где ответы разные.' + S, weight=1.5),
-    Strategy('ties', 'WA', 'равенство', 'Ответ решается точным равенством: касание, равные расстояния, граница включена или нет.' + S),
+    Strategy('ties', 'WA', 'равенство', 'Разбери точное равенство порогу и ближайшие допустимые значения с обеих сторон. Для событий с общей координатой проверь, что означает касание по условию.' + S),
     Strategy('extreme-answer', 'WA', 'крайний ответ', 'Правильный ответ крайний: 0, -1, «невозможно», максимум.' + S),
     Strategy('two', 'WA', 'два-три объекта', 'Ровно два или три объекта в самой неудобной конфигурации.' + S),
     Strategy('signs', 'WA', 'знаки', 'Смесь отрицательных, нулевых и положительных значений, если разрешено.' + S),
     Strategy('dup-order', 'WA', 'дубли+порядок', 'Равные значения в разных позициях: выбор среди равных и устойчивость.' + S),
+    Strategy('split', 'WA', 'границы разбиения',
+             'Возьми длину около степени двойки и разные перемешанные значения. Проследи границы обеих частей и из какого буфера читается каждый элемент.' + S),
+    Strategy('invariant', 'WA', 'глобальное условие',
+             'Сохрани все соседние сравнения, нарушив одно требование между удалёнными элементами. Остальные свойства оставь верными.' + S),
+    Strategy('first-feasible', 'WA', 'первый допустимый',
+             'Создай два допустимых ответа разного качества. Помести худший первым в порядке обхода решения и докажи лучший.' + S),
+    Strategy('witness', 'WA', 'восстановление',
+             'Пусть оптимум достигается поздно или перед неудачной итерацией. Проверь, что выведенные объекты допустимы и дают напечатанное значение.' + S),
+    Strategy('oracle', 'WA', 'малый перебор',
+             'Возьми малые объекты над двумя-тремя различимыми значениями. Вычисли ответ перебором по определению, выбери вход с нарушением условия.' + S),
     # Wrong answer, large inputs.
+    Strategy('cutoff', 'WA', 'ограниченный перебор',
+             'Найди предел окна или числа сохранённых кандидатов. Помести единственный оптимум за пределом и проверь, что другие проходы его тоже пропускают.',
+             'generator'),
     Strategy('overflow', 'WA', 'переполнение', 'Суммы или произведения выходят за int32 в решении.' + L, 'generator', 1.5),
-    Strategy('precision', 'WA', 'точность', 'Вещественные вычисления: погрешность или eps меняют ответ.' + L, 'generator', 0.7),
+    Strategy('precision', 'WA', 'точность', 'Проверь границы поиска и разрядность напечатанного числа. Выбери допустимый масштаб с дробным ответом и вычисли ошибку относительно допуска.' + L, 'generator', 0.7),
     Strategy('random-max', 'WA', 'большой случайный', 'Большой случайный вход с повторами и крайними значениями.', 'generator'),
     # Time limit.
-    Strategy('worst-case', 'TL', 'худший случай', 'Найди квадратичную или повторную работу решения и построй худший вход.' + L,
+    Strategy('worst-case', 'TL', 'худший случай', 'Найди операцию внутри цикла: вставку со сдвигом, копирование, очистку или обход. Увеличь и число вызовов, и объём работы каждого.' + L,
              'generator', 2.0),
     Strategy('adversarial', 'TL', 'неудобная структура',
-             'Цепочка, звезда, все равны или отсортировано — где решение работает дольше всего.' + L, 'generator', 1.5),
+             'Восстанови выбор опоры, включая приоритет равных и фиксированный seed. Сохраняй большой остаток после каждого разбиения и проверь ранний выход.' + L, 'generator', 1.5),
+    Strategy('pruning', 'TL', 'ранний выход',
+             'Найди условие отсечения по текущему ответу. Построй малый пример, где три итерации подряд продолжают дорогой поиск, затем масштабируй его.',
+             'generator'),
+    Strategy('branching', 'TL', 'ветвление поиска',
+             'Заполни обе ветви поиска разными состояниями. Сделай отсечение возможным только глубоко и повтори такой запрос много раз.',
+             'generator'),
+    Strategy('distinct-states', 'TL', 'различные состояния',
+             'Определи ключ дедупликации. Построй данные, где почти каждая операция создаёт новое состояние, и оцени их число.',
+             'generator'),
     Strategy('many-queries', 'TL', 'много запросов', 'Максимум запросов или наборов, каждый заставляет решение работать заново.' + L,
              'generator'),
     Strategy('io-heavy', 'TL', 'ввод-вывод', 'Максимальный объём ввода и вывода.' + L, 'generator', 0.6),
     # Runtime error.
     Strategy('array-bounds', 'RE', 'размер массива', 'Массивы или константы решения меньше ограничений — выйди за них.' + L,
              'generator', 2.0),
-    Strategy('recursion', 'RE', 'рекурсия', 'Рекурсия максимальной глубины: цепочка (Python ~1000 вызовов, стек C++).' + L,
+    Strategy('recursion', 'RE', 'рекурсия', 'Построй допустимую цепочку рекурсивных вызовов. Сохрани прохождение ранних проверок и сравни глубину с эталоном.' + L,
              'generator', 1.5),
     Strategy('index-edge', 'RE', 'индекс -1/n', 'Обращение к индексу -1 или n на крайнем элементе.' + S),
-    Strategy('empty', 'RE', 'пусто', 'Пустые части или n=0/1, если разрешено: пустой контейнер, деление на ноль.' + S),
+    Strategy('empty', 'RE', 'пусто', 'Найди операцию, требующую непустой результат. Подбери минимальный допустимый вход, где поиск ничего не находит и выполнение доходит до операции.' + S),
     # Many random small cases packed into one input (multitest formats): thousands of checks per request.
     Strategy('pack', 'WA', 'пакет мультитеста', PACK + ' Используй модуль random.', 'generator', 4.0),
     Strategy('memory-profile', 'ML', 'профиль памяти',
-             'Построй репрезентативный допустимый набор для проверки пространственной сложности. '
-             'Сохрани воспроизводимость и ограничения условия, оцени ожидаемый правильный ответ.',
+             'Посчитай размеры таблицы и байты на ячейку. Увеличь параметры в произведении, сохрани малое число входных объектов, если возможно. Сравни с лимитом и эталоном.',
+             'generator'),
+    Strategy('memory-peak', 'ML', 'пик памяти',
+             'Посчитай одновременно живые версии, копии и временные буферы. Построй допустимый вход с пиком выше лимита, на котором эталон помещается в память.',
              'generator'),
 )
 
@@ -98,7 +120,7 @@ REVIEW_MODES = {
                           'Построй один воспроизводимый допустимый вход нужной длины. '
                           'Проверь математический признак, из-за которого ответы различаются.', 'generator'),
     'benchmark': Strategy('review-benchmark', 'TL', 'сложность по коду',
-                          'Построй допустимый вход, на котором частота дорогой операции максимальна. '
+                          'Найди дорогую операцию и условие её отсечения. Сохрани дорогую ветвь на многих шагах, учитывая выбор среди равных. '
                           'Сопоставь сложность решения и эталона.', 'generator'),
 }
 
@@ -130,7 +152,7 @@ PACK_SHARE = 0.2   # one pack request checks thousands of small cases, so it get
 def choose(pair, rng, findings=(), recent=(), focus=None):
     """Pick a strategy after the initial random sampling stage (pack has a fixed share)."""
     pack = [s for s in POOL if s.key == 'pack']
-    explored = {s.kind for s in (*POOL, REVIEW) if s.key in recent} >= set(KINDS)
+    explored = {s.kind for s in (*POOL, *REVIEW_MODES.values()) if s.key in recent} >= set(KINDS)
     if pack and explored and focus in (None, 'WA') and recent[-1:] != ['pack'] and rng.random() < PACK_SHARE:
         return pack[0]
     kinds = weights_for(pair, findings, focus)
@@ -138,7 +160,7 @@ def choose(pair, rng, findings=(), recent=(), focus=None):
     blocked = set(recent[-3:])
     pool = [s for s in options if s.key not in blocked] or options
     if not focus:
-        tried = {s.kind for s in (*POOL, REVIEW) if s.key in recent}
+        tried = {s.kind for s in (*POOL, *REVIEW_MODES.values()) if s.key in recent}
         unexplored = [s for s in pool if s.kind not in tried]
         if unexplored:
             pool = unexplored           # every kind gets one try before the shares apply
@@ -146,6 +168,26 @@ def choose(pair, rng, findings=(), recent=(), focus=None):
     kind = rng.choices(present, weights=[kinds.get(k, 0.05) for k in present], k=1)[0]
     members = [s for s in pool if s.kind == kind]
     return rng.choices(members, weights=[s.weight for s in members], k=1)[0]
+
+
+def automatic_strategy(pair, rng, findings, recent):
+    """Use a code-review finding when available, covering each kind before repeats."""
+    if not recent and findings:
+        return findings.pop(0)
+    tried = {s.kind for s in (*POOL, *REVIEW_MODES.values()) if s.key in recent}
+    for kind in KINDS:
+        if kind in tried:
+            continue
+        for index, (strategy, _) in enumerate(findings):
+            if strategy.kind == kind:
+                return findings.pop(index)
+        if kind == 'TL':
+            return REVIEW_MODES['benchmark'], None
+        members = [s for s in POOL if s.kind == kind and s.key != 'pack']
+        return rng.choices(members, weights=[s.weight for s in members], k=1)[0], None
+    if findings:
+        return findings.pop(0)
+    return choose(pair, rng, recent=recent), None
 
 
 SEED_CALL = re.compile(r'^(\s*)(?:random\.)?seed\s*\(.*\)\s*$', re.M)

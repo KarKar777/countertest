@@ -2,6 +2,7 @@
 # ./run.sh                 — прогнать примеры из условий через харнесс
 # ./run.sh qwen [пары] ... — параллельный поиск контртестов агентами Qwen (harness/hunt.py)
 # ./run.sh qwen-classic    — прежний последовательный поиск (harness/contest.py)
+# ./run.sh task ...        — поиск по одной задаче/решению (harness/task.py)
 # ./run.sh bundle          — проверить кандидатов и собрать ZIP
 set -eu
 cd "$(dirname "$0")"

@@ -13,6 +13,7 @@ MODEL = 'Qwen/Qwen3-Coder-Next'
 OFFICIAL_HOST = 'hack-contest.hse-hack-club.ru'
 RESPONSE_FORMATS = ('input', 'generator')
 BODY_LIMIT = 2 * 1024**2
+DEFAULT_TOKEN_FILE = Path('.secrets/participant.token')
 FINISH_REASONS = ('stop', 'length', 'content_filter', 'tool_calls', 'function_call')
 FENCE_OPEN = re.compile(r'```(?:json)?[ 	]*', re.IGNORECASE)
 
@@ -167,13 +168,15 @@ def review(pair, mock, timeout, max_tokens, hint):
 def _complete(pair, mock, timeout, max_tokens, hint, response_format):
     url = validate_endpoint(mock)
     key = 'mock' if mock else os.environ.get('QWEN_API_KEY') or os.environ.get('HACK_TOKEN')
-    if not key and os.environ.get('HACK_TOKEN_FILE'):
+    # Same lookup order as the official client.py: HACK_TOKEN_FILE, then .secrets/participant.token.
+    token_file = os.environ.get('HACK_TOKEN_FILE') or (DEFAULT_TOKEN_FILE if DEFAULT_TOKEN_FILE.is_file() else '')
+    if not key and token_file:
         try:
-            key = Path(os.environ['HACK_TOKEN_FILE']).read_text(encoding='utf-8').strip()
+            key = Path(token_file).read_text(encoding='utf-8').strip()
         except (OSError, UnicodeError):
-            raise ProviderError('Не удалось прочитать HACK_TOKEN_FILE') from None
+            raise ProviderError('Не удалось прочитать файл ключа команды') from None
     if not key:
-        raise ProviderError('Не задан QWEN_API_KEY, HACK_TOKEN или HACK_TOKEN_FILE')
+        raise ProviderError('Не задан QWEN_API_KEY, HACK_TOKEN, HACK_TOKEN_FILE или .secrets/participant.token')
     if any(not 33 <= ord(character) <= 126 for character in key):
         raise ProviderError('Ключ команды содержит недопустимые символы')
     prompt = json.dumps({

@@ -3,15 +3,16 @@ from hashlib import sha256
 import re
 
 
-from . import radio, validators_a, validators_b
+from . import radio, validators_a, validators_b, validators_final
 from .validators_b import ReviewRequired
 
 
-VERSION = 'semantic-and-validity-3'
-VALIDATORS = {**validators_a.VALIDATORS, **validators_b.VALIDATORS, radio.STATEMENT: radio.validate}
+VERSION = 'semantic-and-validity-4'
+VALIDATORS = {**validators_a.VALIDATORS, **validators_b.VALIDATORS, radio.STATEMENT: radio.validate,
+              **validators_final.VALIDATORS}
 CHECKERS = {}
 # Judges see the input and both outputs and return (verdict, reason) themselves.
-JUDGES = {radio.STATEMENT: radio.judge}
+JUDGES = {radio.STATEMENT: radio.judge, **validators_final.JUDGES}
 
 
 def tournament(data, output):

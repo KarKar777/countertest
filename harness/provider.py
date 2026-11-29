@@ -193,16 +193,45 @@ def parse_completion(raw, response_format='input'):
         raise error('кандидат', 'поле не кодируется в UTF-8') from None
 
 
-def generate(pair, mock, timeout, max_tokens, hint, response_format='input'):
-    return _complete(pair, mock, timeout, max_tokens, hint, response_format)
+def generate(pair, mock, timeout, max_tokens, hint, response_format='input', *, focus='answer',
+             temperature=None):
+    """focus='resources' asks for a time-limit or runtime-error input instead of a wrong answer."""
+    return _complete(pair, mock, timeout, max_tokens, hint, response_format, focus, temperature)
 
 
 def review(pair, mock, timeout, max_tokens, hint):
     return _complete(pair, mock, timeout, max_tokens, hint, 'review')
 
 
-def _complete(pair, mock, timeout, max_tokens, hint, response_format):
+def ask_json(instructions, content, *, mock=False, timeout=90, max_tokens=1024, temperature=None):
+    """One free-form request whose answer must be a JSON object (used by helper agents)."""
     url = validate_endpoint(mock)
+    payload = {'model': MODEL, 'max_tokens': max_tokens, 'stream': False,
+               'messages': [{'role': 'system', 'content': instructions},
+                            {'role': 'user', 'content': content}]}
+    if temperature is not None:
+        payload['temperature'] = temperature
+    raw = _post(url, _key(mock), payload, timeout)
+    try:
+        message = json.loads(raw)['choices'][0]['message']['content']
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise ProviderError('Ответ API не содержит сообщения') from None
+    body = (message or '').strip()
+    if body.startswith('<think>'):
+        body = body.partition('</think>')[2].strip()
+    start, end = body.find('{'), body.rfind('}')
+    if start < 0 or end < start:
+        raise CompletionFormatError('Ответ агента не содержит JSON-объекта')
+    try:
+        answer = json.loads(body[start:end + 1], strict=False)
+    except ValueError:
+        raise CompletionFormatError('Ответ агента содержит некорректный JSON') from None
+    if not isinstance(answer, dict):
+        raise CompletionFormatError('Ответ агента не является JSON-объектом')
+    return answer
+
+
+def _key(mock):
     key = 'mock' if mock else os.environ.get('QWEN_API_KEY') or os.environ.get('HACK_TOKEN')
     # Same lookup order as the official client.py: HACK_TOKEN_FILE, then .secrets/participant.token.
     token_file = os.environ.get('HACK_TOKEN_FILE') or (DEFAULT_TOKEN_FILE if DEFAULT_TOKEN_FILE.is_file() else '')
@@ -215,6 +244,32 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format):
         raise ProviderError('Не задан QWEN_API_KEY, HACK_TOKEN, HACK_TOKEN_FILE или .secrets/participant.token')
     if any(not 33 <= ord(character) <= 126 for character in key):
         raise ProviderError('Ключ команды содержит недопустимые символы')
+    return key
+
+
+def _post(url, key, payload, timeout):
+    request = Request(url, data=json.dumps(payload, ensure_ascii=False).encode(), headers={
+        'Authorization': 'Bearer ' + key,
+        'Content-Type': 'application/json',
+    })
+    opener = build_opener(ProxyHandler({}), NoRedirects())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(BODY_LIMIT + 1)
+        if len(raw) > BODY_LIMIT:
+            raise ProviderError('Ответ превышает лимит размера')
+    except HTTPError as error:
+        with error:
+            condition = {401: 'авторизация', 403: 'доступ', 429: 'квота/лимит запросов'}.get(error.code, 'ошибка API')
+        raise ProviderError(f'HTTP {error.code}: {condition}') from None
+    except (TimeoutError, OSError, URLError) as error:
+        raise ProviderError(f'Связь с API недоступна: {type(error).__name__}') from None
+    return raw
+
+
+def _complete(pair, mock, timeout, max_tokens, hint, response_format, focus='answer', temperature=None):
+    url = validate_endpoint(mock)
+    key = _key(mock)
     prompt = json.dumps({
         'pair': pair.id,
         'statement': pair.statement,
@@ -233,6 +288,13 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format):
             'и fix (минимальная правка). Если ошибок не нашлось, верни пустой список. '
             'Не генерируй входы, сценарии воспроизведения или исполняемый код.'
         )
+    elif focus == 'resources':
+        instructions = (
+            'Сформируй один корректный вход по формату и ограничениям задачи. '
+            'Цель — превышение лимита времени или ошибка выполнения в solution_source '
+            '(выход за границы массива, переполнение стека, деление на ноль), '
+            'при этом reference_source обязан уложиться в лимиты и завершиться корректно. '
+        )
     else:
         instructions = (
             'Сформируй один корректный вход по формату и ограничениям задачи. '
@@ -249,7 +311,9 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format):
             'Затем selected: номер наиболее обоснованной гипотезы, начиная с 1. '
             'Затем hypothesis: краткий план проверки выбранной гипотезы, обоснование '
             'допустимости и ожидаемый результат. Учитывай погрешность и альтернативные '
-            'допустимые ответы. Проверяй смысл ответа, а не сбои, таймауты или ресурсы. '
+            'допустимые ответы. ' + ('Цель — таймаут или ошибка выполнения решения; эталон должен уложиться в лимиты. '
+                                     if focus == 'resources' else
+                                     'Проверяй смысл ответа, а не сбои, таймауты или ресурсы. ') +
             'Только затем generator: реализуй вход с указанным свойством для выбранной гипотезы. '
             'В generator помести исполняемый исходник Python 3 без обёртки Markdown. '
             'Используй только стандартную библиотеку. Скрипт должен без stdin, аргументов '
@@ -272,20 +336,6 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format):
         'max_tokens': max_tokens,
         'stream': False,
     }
-    request = Request(url, data=json.dumps(payload, ensure_ascii=False).encode(), headers={
-        'Authorization': 'Bearer ' + key,
-        'Content-Type': 'application/json',
-    })
-    opener = build_opener(ProxyHandler({}), NoRedirects())
-    try:
-        with opener.open(request, timeout=timeout) as response:
-            raw = response.read(BODY_LIMIT + 1)
-        if len(raw) > BODY_LIMIT:
-            raise ProviderError('Ответ превышает лимит размера')
-    except HTTPError as error:
-        with error:
-            condition = {401: 'авторизация', 403: 'доступ', 429: 'квота/лимит запросов'}.get(error.code, 'ошибка API')
-        raise ProviderError(f'HTTP {error.code}: {condition}') from None
-    except (TimeoutError, OSError, URLError) as error:
-        raise ProviderError(f'Связь с API недоступна: {type(error).__name__}') from None
-    return parse_completion(raw, response_format)
+    if temperature is not None:
+        payload['temperature'] = temperature
+    return parse_completion(_post(url, key, payload, timeout), response_format)

@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from harness import contest
+from harness import contest, history
+from harness.hints import GENERIC
 from harness.radio import judge
 from harness.provider import parse_completion
 
@@ -85,3 +86,42 @@ class ContestStartTests(unittest.TestCase):
                   patch.object(contest, 'check', return_value={'id': 'sample', 'verdict': 'match'})):
                 self.assertEqual(contest.main(), 3)
                 self.assertEqual(seen, ['1-1', '1-2'] * 3)
+
+    def test_custom_hints_and_defaults_reach_provider_with_previous_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with ZipFile(root / 'problems.zip', 'w') as archive:
+                archive.writestr('1/statement.md', 'Synthetic fixture: read an integer')
+                archive.writestr('1/1-2.py', 'print(input())')
+                archive.writestr('1/1-correct.py', 'print(input())')
+            hints = []
+            inputs = iter((b'7\n', b' 7\n', b'8\n', b'9\n'))
+
+            def generate(pair, mock, timeout, max_tokens, hint):
+                hints.append(hint)
+                return next(inputs), 'example'
+
+            def save_match(pair, data, state, semantics, hypothesis):
+                settings = {'synthetic': True}
+                identifier = history.check_id(pair, data, settings)
+                owner, _ = history.reserve(state, identifier, pair.id, data)
+                result = {'id': identifier, 'verdict': 'match', 'settings': settings}
+                history.save(state, identifier, owner, result)
+                return result
+
+            with (patch.object(contest, 'PROJECT', root), patch.object(contest, 'DATA', root),
+                  patch.dict('os.environ', {}, clear=True),
+                  patch.object(contest, 'reserve_slot', return_value=0),
+                  patch.object(contest.provider, 'generate', side_effect=generate),
+                  patch.object(contest, 'check', side_effect=save_match)):
+                with patch('sys.argv', ['qwen', '1-2', '--hint', 'First', '--hint', 'Second']):
+                    self.assertEqual(contest.main(), 0)
+                with patch('sys.argv', ['qwen', '1-2']):
+                    self.assertEqual(contest.main(), 0)
+                    self.assertEqual(contest.main(), 0)
+            self.assertTrue(hints[0].startswith('First'))
+            self.assertTrue(hints[1].startswith('Second'))
+            self.assertIn(json.dumps(['7\n']), hints[1])
+            self.assertTrue(hints[2].startswith(GENERIC[0]))
+            self.assertTrue(hints[3].startswith(GENERIC[1]))
+            self.assertIn(json.dumps(['8\n', ' 7\n']), hints[3])

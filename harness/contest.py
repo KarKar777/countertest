@@ -10,6 +10,7 @@ import time
 
 from . import provider
 from .__main__ import check
+from .hints import choose_hint, pair_context
 from .history import check_id, connect, provider_event, rejected_checks
 from .source import Archive
 from .examples import DATA, PROJECT
@@ -46,17 +47,20 @@ def saved_candidate(pair, state):
     return False
 
 
-def run_pair(pair, state, attempt):
+def run_pair(pair, state, custom_hint):
+    strategy, previous_inputs = choose_hint(pair, state, custom_hint)
+    hint = (strategy + ' Составь небольшой допустимый тест для проверки этой гипотезы. '
+            'В hypothesis укажи ожидаемый ответ по условию и объясни, где может отличаться ответ решения.')
+    if previous_inputs:
+        hint += (' Для сравнения: ранее проверенные входы в JSON. Выбери другой набор данных. '
+                 + json.dumps(previous_inputs, ensure_ascii=False))
+    event = {'pair': pair.id, 'pair_context': pair_context(pair), 'hint': strategy, 'mock': False}
+    print(f'{pair.id} — {strategy}', flush=True)
     try:
-        data, hypothesis = provider.generate(pair, False, 90, 2048,
-            ('Проверь обычный случай. ', 'Проверь равенства, если они допустимы. ',
-             'Проверь влияние порядка значений. ')[attempt] +
-            'Составь небольшой допустимый пример для проверки математического ответа. '
-            'Вручную вычисли правильный ответ и объясни его в hypothesis. '
-            'Верни объект JSON с полями input (строка с полным stdin) и hypothesis (строка).', 'input')
+        data, hypothesis = provider.generate(pair, False, 90, 2048, hint)
         result = check(pair, data, state, True, hypothesis)
-        provider_event(state, {'pair': pair.id, 'id': result['id'], 'verdict': result['verdict'],
-                               'hypothesis': hypothesis, 'mock': False, 'response_format': 'input',
+        provider_event(state, {**event, 'id': result['id'], 'verdict': result['verdict'],
+                               'hypothesis': hypothesis, 'response_format': 'input',
                                'duplicate': result.get('duplicate', False)})
         print(pair.id, result['verdict'], result.get('reason', ''))
         if result.get('candidate'):
@@ -65,7 +69,7 @@ def run_pair(pair, state, attempt):
             return 'error'
         return result['verdict']
     except provider.ProviderError as error:
-        provider_event(state, {'pair': pair.id, 'verdict': 'provider_error', 'reason': str(error)})
+        provider_event(state, {**event, 'verdict': 'provider_error', 'reason': str(error)})
         print(f'{pair.id}: {error}', file=sys.stderr)
         if isinstance(error, provider.CompletionFormatError):
             return 'format_error'
@@ -76,7 +80,15 @@ def main():
     parser = argparse.ArgumentParser(description='Проверка решений из архива через Qwen ФКН')
     parser.add_argument('pair', help='ID пары из архива или all',
                         default='1-2', nargs='?')
+    parser.add_argument('--hint', action='append', default=[], help='своя гипотеза, можно указать несколько раз')
+    parser.add_argument('--attempts', type=int, choices=range(1, 21), metavar='N',
+                        help='максимум запросов на пару за запуск (от 1 до 20)')
     args = parser.parse_args()
+    custom_hints = list(dict.fromkeys(hint.strip() for hint in args.hint))
+    if '' in custom_hints or len(custom_hints) > 20:
+        parser.error('--hint: укажите от 1 до 20 непустых подсказок либо пропустите флаг')
+    batch = args.pair == 'all'
+    attempts = args.attempts or len(custom_hints) or (3 if batch else 1)
     state = PROJECT / 'campaign'
     archive = Archive(DATA / 'problems.zip')
     token_dir = DATA / 'private' if DATA == PROJECT.parent else DATA
@@ -84,7 +96,6 @@ def main():
     if not token_file.is_file():
         token_file = PROJECT / '.secrets/participant.token'
     os.environ.setdefault('HACK_TOKEN_FILE', str(token_file))
-    batch = args.pair == 'all'
     try:
         state.mkdir(parents=True, exist_ok=True)
         with (state / 'contest.lock').open('a') as lock, closing(sqlite3.connect(state / 'quota.sqlite3')) as db:
@@ -104,20 +115,21 @@ def main():
                     print(f'{key}: контртест уже сохранён', flush=True)
                 else:
                     pending.append(pair)
-            for attempt in range(3 if batch else 1):
+            for attempt in range(attempts):
                 retry = []
+                custom_hint = custom_hints[attempt] if attempt < len(custom_hints) else None
                 for pair in pending:
                     while delay := reserve_slot(db):
                         print(f'Следующий запрос доступен через {delay:.3f} с.', flush=True)
-                        if not batch:
+                        if not batch and attempts == 1:
                             return 2
                         time.sleep(delay)
                     print(f'Запрос Qwen для {pair.id}, попытка {attempt + 1}', flush=True)
-                    verdict = run_pair(pair, state, attempt)
+                    verdict = run_pair(pair, state, custom_hint)
                     if verdict == 'error':
                         return 1
-                    if verdict == 'format_error':
-                        if batch and attempt < 2:
+                    if verdict in ('format_error', 'invalid_input'):
+                        if attempt + 1 < attempts:
                             retry.append(pair)
                             print(f'{pair.id}: новый запрос в следующем круге.', flush=True)
                         else:

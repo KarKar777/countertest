@@ -1,12 +1,10 @@
 """Check one pair or all archive pairs with Qwen."""
 import argparse
-from contextlib import closing
 import fcntl
 import json
 import os
 import sqlite3
 import sys
-import time
 
 from . import provider
 from .__main__ import check
@@ -14,21 +12,6 @@ from .hints import choose_hint, pair_context
 from .history import check_id, connect, provider_event, rejected_checks
 from .source import Archive
 from .examples import DATA, PROJECT
-
-
-REQUEST_INTERVAL_SECONDS = 0.2
-
-
-def reserve_slot(db):
-    with db:
-        db.execute('BEGIN IMMEDIATE')
-        db.execute('CREATE TABLE IF NOT EXISTS quota (id INTEGER PRIMARY KEY, started REAL)')
-        row = db.execute('SELECT started FROM quota WHERE id=1').fetchone()
-        now = time.time()
-        if row and now < row[0] + REQUEST_INTERVAL_SECONDS:
-            return row[0] + REQUEST_INTERVAL_SECONDS - now
-        db.execute('INSERT OR REPLACE INTO quota VALUES (1, ?)', (now,))
-        return 0
 
 
 def saved_candidate(pair, state):
@@ -98,7 +81,7 @@ def main():
     os.environ.setdefault('HACK_TOKEN_FILE', str(token_file))
     try:
         state.mkdir(parents=True, exist_ok=True)
-        with (state / 'contest.lock').open('a') as lock, closing(sqlite3.connect(state / 'quota.sqlite3')) as db:
+        with (state / 'contest.lock').open('a') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             pairs = [key for key, _ in archive.list()]
             if not pairs:
@@ -119,11 +102,6 @@ def main():
                 retry = []
                 custom_hint = custom_hints[attempt] if attempt < len(custom_hints) else None
                 for pair in pending:
-                    while delay := reserve_slot(db):
-                        print(f'Следующий запрос доступен через {delay:.3f} с.', flush=True)
-                        if not batch and attempts == 1:
-                            return 2
-                        time.sleep(delay)
                     print(f'Запрос Qwen для {pair.id}, попытка {attempt + 1}', flush=True)
                     verdict = run_pair(pair, state, custom_hint)
                     if verdict == 'error':

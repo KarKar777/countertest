@@ -1,3 +1,4 @@
+import fcntl
 import json
 from pathlib import Path
 import tempfile
@@ -22,7 +23,7 @@ class ContestStartTests(unittest.TestCase):
         raw = json.dumps({'choices': [{'message': {'content': '{"input":"2\\n"}'}}]}).encode()
         self.assertEqual(parse_completion(raw)[0], b'2\n')
 
-    def test_second_launch_respects_shared_slot(self):
+    def test_concurrent_launch_is_blocked_and_sequential_launch_is_immediate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with ZipFile(root / 'problems.zip', 'w') as archive:
@@ -31,15 +32,20 @@ class ContestStartTests(unittest.TestCase):
                 archive.writestr('1/1-correct.py', 'print(1)')
             with (patch.object(contest, 'PROJECT', root), patch.object(contest, 'DATA', root), patch('sys.argv', ['qwen']),
                   patch.dict('os.environ', {}, clear=True),
-                  patch.object(contest, 'time') as clock,
                   patch.object(contest.provider, 'generate', return_value=(b'1', 'example')) as model,
                   patch.object(contest, 'check', return_value={'id': 'sample', 'verdict': 'match'})):
-                clock.time.return_value = 100
+                state = root / 'campaign'
+                state.mkdir()
+                with (state / 'contest.lock').open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(contest.main(), 2)
+                model.assert_not_called()
                 self.assertEqual(contest.main(), 0)
-                self.assertEqual(contest.main(), 2)
-                model.assert_called_once()
+                self.assertEqual(contest.main(), 0)
+                self.assertEqual(model.call_count, 2)
+                self.assertFalse((state / 'quota.sqlite3').exists())
 
-    def test_all_waits_and_resumes(self):
+    def test_all_resumes_after_an_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             with ZipFile(root / 'problems.zip', 'w') as archive:
@@ -49,19 +55,15 @@ class ContestStartTests(unittest.TestCase):
                     archive.writestr(f'{name[0]}/{name}.py', 'print(2)')
             with (patch.object(contest, 'PROJECT', root), patch.object(contest, 'DATA', root),
                   patch('sys.argv', ['qwen', 'all']), patch.dict('os.environ', {}, clear=True),
-                  patch.object(contest, 'time') as clock,
                   patch.object(contest, 'saved_candidate', return_value=False),
                   patch.object(contest, 'run_pair', side_effect=['match', 'error', 'match', 'candidate',
                                                                  'match', 'match']) as run):
-                clock.time.side_effect = [100, 100.05, 100.2, 102, 103, 104, 105]
                 self.assertEqual(contest.main(), 1)
                 # Only mark the second pair as saved after its successful check.
                 def saved(pair, state):
                     return pair.id == '2-1' and run.call_count >= 4
                 with patch.object(contest, 'saved_candidate', side_effect=saved):
                     self.assertEqual(contest.main(), 0)
-                clock.sleep.assert_called_once()
-                self.assertAlmostEqual(clock.sleep.call_args.args[0], 0.15)
                 self.assertEqual([call.args[0].id for call in run.call_args_list],
                                  ['1-1', '2-1', '1-1', '2-1', '1-1', '1-1'])
 
@@ -81,7 +83,6 @@ class ContestStartTests(unittest.TestCase):
 
             with (patch.object(contest, 'PROJECT', root), patch.object(contest, 'DATA', root),
                   patch.dict('os.environ', {}, clear=True), patch('sys.argv', ['qwen', 'all']),
-                  patch.object(contest, 'reserve_slot', return_value=0),
                   patch.object(contest.provider, 'generate', side_effect=generate),
                   patch.object(contest, 'check', return_value={'id': 'sample', 'verdict': 'match'})):
                 self.assertEqual(contest.main(), 3)
@@ -111,7 +112,6 @@ class ContestStartTests(unittest.TestCase):
 
             with (patch.object(contest, 'PROJECT', root), patch.object(contest, 'DATA', root),
                   patch.dict('os.environ', {}, clear=True),
-                  patch.object(contest, 'reserve_slot', return_value=0),
                   patch.object(contest.provider, 'generate', side_effect=generate),
                   patch.object(contest, 'check', side_effect=save_match)):
                 with patch('sys.argv', ['qwen', '1-2', '--hint', 'First', '--hint', 'Second']):

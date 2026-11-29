@@ -76,6 +76,24 @@ class HuntTest(unittest.TestCase):
         rows = (self.root / 'campaign/hunt/attempts.jsonl').read_text().splitlines()
         self.assertEqual({json.loads(row)['kind'] for row in rows}, {'WA', 'TL', 'RE', 'ML'})
 
+    def test_reviewer_can_request_a_generator_or_benchmark(self):
+        for mode, focus in [('generator', 'answer'), ('benchmark', 'timing')]:
+            with self.subTest(mode=mode):
+                calls = []
+
+                def generate(pair, mock, timeout, max_tokens, hint, response_format, **options):
+                    calls.append((response_format, options['focus'], hint))
+                    return b'print(3)', 'valid synthetic example'
+
+                findings = [{'line': 1, 'explanation': 'проверь размер', 'fix': 'проверь формулу',
+                             'test_mode': mode}]
+                with patch.object(provider, 'review', return_value=findings):
+                    self.run_hunt('2-1', '--workers', '1', '--attempts', '1', '--state', str(self.root / mode),
+                                  generate=generate, review=True)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][:2], ('generator', focus))
+                self.assertIn('Строка 1: проверь размер', calls[0][2])
+
     def test_compile_error_skips_model(self):
         with ZipFile(self.archive, 'a') as archive:
             archive.writestr('3/statement.md', 'Print n.')
@@ -206,6 +224,19 @@ class GateTest(unittest.TestCase):
 
 
 class StressTest(unittest.TestCase):
+    def test_invalid_seeds_do_not_count_as_matches_or_stop_at_old_candidate(self):
+        checks = [
+            {'verdict': 'candidate', 'duplicate': True},
+            {'verdict': 'invalid_input', 'reason': 'нарушен диапазон'},
+            {'verdict': 'invalid_input', 'reason': 'лишние числа'},
+        ]
+        with patch.object(hunt, 'run_generator', return_value=b'1'), patch.object(hunt, 'check', side_effect=checks):
+            _, result, variants = hunt.stress_run(None, 'print(1)', 3, None, 'fixture')
+        self.assertEqual(variants, 3)
+        self.assertEqual(result['verdict'], 'invalid_input')
+        self.assertIn('с совпадением 0', result['reason'])
+        self.assertIn('лишние числа', result['reason'])
+
     def test_seeded_replaces_qwen_seed_and_varies_output(self):
         source = 'import random\nrandom.seed(42)\nprint(random.randint(1, 10**9))\n'
         outputs = set()

@@ -132,12 +132,18 @@ class LinuxSandbox:
         else:
             if not Path('/usr/bin/g++').is_file():
                 raise Unavailable('Для C++ требуется /usr/bin/g++')
-            tag = 'linux-g++'
+            tag = f'{LINUX_VERSION}-g++-{Path("/usr/bin/g++").stat().st_mtime_ns}'
             compiled = cached_binary(source, tag, path / 'program')
             if compiled is None:
                 compiled = self._run(directory, ['/usr/bin/g++', *CXX_FLAGS,
                                                   'solution.cpp', '-o', 'program'],
                                      b'', 20, 1024, compile_source=True)
+                if (compiled.status == 'compile_error' and b'__builtin_clzg' in compiled.stderr
+                        and b'has signed type' in compiled.stderr and b'__bit_width' in compiled.stderr):
+                    compiled = self._run(directory, ['/usr/bin/g++', *CXX_FLAGS,
+                                                      '-D_GLIBCXX_DO_NOT_USE_BUILTIN_TRAITS',
+                                                      'solution.cpp', '-o', 'program'],
+                                         b'', 20, 1024, compile_source=True)
                 if compiled.status == 'ok':
                     store_binary(source, tag, path / 'program')
             if compiled.status != 'ok':

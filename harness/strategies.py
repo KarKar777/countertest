@@ -23,6 +23,8 @@ class Strategy:
 
     @property
     def focus(self):
+        if self.key == 'review-benchmark':
+            return 'timing'
         return 'answer' if self.kind in ('WA', 'ML') else 'resources'
 
     @property
@@ -84,6 +86,19 @@ POOL = (
 )
 
 REVIEW = Strategy('review', 'WA', 'находка ревьюера', 'Построй вход, проходящий через строку из находки ревьюера.' + S, weight=3.0)
+REVIEW_MODES = {
+    'input': REVIEW,
+    'generator': Strategy('review-generator', 'WA', 'генератор по коду',
+                          'Построй один воспроизводимый допустимый вход нужной длины. '
+                          'Проверь математический признак, из-за которого ответы различаются.', 'generator'),
+    'stress': Strategy('review-stress', 'WA', 'перебор по коду',
+                       'Варьируй только свойство, которое выделил ревьюер. '
+                       'Выбирай небольшие входы, для которых можно посчитать ответ перебором.' + STRESS,
+                       'generator', repeat=12),
+    'benchmark': Strategy('review-benchmark', 'TL', 'сложность по коду',
+                          'Построй допустимый вход, на котором частота дорогой операции максимальна. '
+                          'Сопоставь сложность решения и эталона.', 'generator'),
+}
 
 KINDS = ('WA', 'TL', 'RE', 'ML')
 

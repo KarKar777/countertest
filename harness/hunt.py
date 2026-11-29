@@ -45,6 +45,7 @@ RATE_LIMIT_PAUSE = (10, 15, 20, 30)
 STATUS_EVERY = 60
 HACKED_REFRESH = 300
 SMALL_INPUT = 300
+REVIEW_CACHE_VERSION = 2
 
 
 class Fatal(RuntimeError):
@@ -194,9 +195,17 @@ class Gate:
 def review_agent(pair, args):
     try:
         findings = provider.review(pair, False, min(args.timeout, 120), 2048,
-                                   'Найди различия в математических ответах двух нормально завершающихся программ '
-                                   'на допустимых данных. В explanation укажи первое различие вычислений, условие его достижимости на малых данных и влияние на конечный ответ. До трёх находок; fix — '
-                                   'по одному короткому предложению. Без рассуждений вне JSON.')
+                                   'Сравни решение с условием и эталоном. Ищи сначала проверяемые причины '
+                                   'неправильного ответа: жёсткие границы поиска и перебора, округление с учётом '
+                                   'допуска, восстановление ответа из промежуточного состояния. '
+                                   'Отдельно оцени, на какой допустимой структуре решение делает существенно '
+                                   'больше вычислений, чем эталон. '
+                                   'Для каждой из максимум трёх находок назови строку и в explanation укажи '
+                                   'первое расхождение вычислений, свойство допустимого входа и прогноз результата. '
+                                   'Укажи test_mode: input для маленького случая, generator если нужна '
+                                   'строго заданная большая структура, stress для серии малых вариантов, '
+                                   'benchmark для сравнения времени вычислений. Разные допустимые ответы '
+                                   'считай эквивалентными. Возвращай разные гипотезы без повторов.')
     except provider.ProviderError as error:
         return [], str(error)
     return [f for f in findings if isinstance(f, dict)][:6], ''
@@ -263,11 +272,15 @@ def describe_input(data):
 
 
 def build_hint(state, strategy, custom):
-    """Include up to eight tried inputs and feedback on the last three attempts."""
-    parts = [custom or strategy.prompt, 'Не повторяй примеры условия. Пиши кратко.']
-    tried = list(dict.fromkeys(e['input'] for e in state.log if e.get('input')))[-8:]
+    """A strategy and a bounded digest of actual outcomes from earlier attempts."""
+    parts = [strategy.prompt]
+    if custom:
+        parts.append(custom)
+    parts.append('Не повторяй примеры условия. Пиши кратко.')
+    tried = list(dict.fromkeys(e['input'] for e in state.log
+                              if e['verdict'] == 'match' and e.get('input')))[-8:]
     if tried:
-        parts.append('Уже проверенные входы: ' + json.dumps(tried, ensure_ascii=False))
+        parts.append('На этих входах ответы совпали: ' + json.dumps(tried, ensure_ascii=False))
     ideas = []
     for entry in state.log[-3:]:
         idea = f'{entry["verdict"]}: {entry.get("hypothesis", "")[:240]}'
@@ -298,6 +311,8 @@ def shown_hint(state, strategy, custom):
 def stress_run(pair, source, repeat, campaign, hypothesis, sandbox=None):
     """Run one Qwen generator with `repeat` seeds; stop at the first discrepancy."""
     last, variants, fresh = None, 0, 0
+    fresh_match = fresh_other = None
+    matches = 0
     for seed in range(repeat):
         try:
             data = run_generator(strategies.seeded(source, seed).encode())
@@ -307,17 +322,28 @@ def stress_run(pair, source, repeat, campaign, hypothesis, sandbox=None):
             continue
         variants += 1
         result = check(pair, data, campaign, True, f'{hypothesis} [seed {seed}]', sandbox=sandbox)
-        fresh += not result.get('duplicate') and result['verdict'] != 'running'
         last = (data, result)
-        if result['verdict'] == 'candidate' or result.get('infrastructure'):
+        if result.get('infrastructure'):
             break
+        if result.get('duplicate') or result['verdict'] == 'running':
+            continue
+        if result['verdict'] == 'candidate':
+            break
+        fresh += 1
+        if result['verdict'] == 'match':
+            matches += 1
+            fresh_match = last
+        else:
+            fresh_other = last
     if last is None:
         raise provider.ProviderError('Генератор не напечатал ни одного теста')
     data, result = last
-    if result['verdict'] != 'candidate':
-        # Report the run as a whole: N tests, how many were new, none broke the solution.
-        result = {**result, 'duplicate': fresh == 0,
-                  'reason': f'новых тестов {fresh} из {variants}. {result.get("reason", "")}'}
+    if not result.get('infrastructure') and (result['verdict'] != 'candidate' or result.get('duplicate')):
+        data, result = fresh_match or fresh_other or last
+        reason = f'новых тестов {fresh} из {variants}, с совпадением {matches}'
+        if matches < fresh and fresh_other:
+            reason += f'; {fresh_other[1].get("reason", fresh_other[1]["verdict"])}'
+        result = {**result, 'duplicate': fresh == 0, 'reason': reason}
     return data, result, variants
 
 
@@ -550,7 +576,7 @@ class Hunt:
                     continue
                 state.preparing = True
                 return ('prepare', state)
-            # The review runs alongside the first attempts instead of blocking the pair.
+            # Finish a pair's review before choosing its first hypothesis.
             if not self.args.no_review and state.findings is None and not state.reviewing:
                 state.reviewing = True
                 return ('review', state)
@@ -558,11 +584,14 @@ class Hunt:
                 continue
             if state.in_flight >= cap or (self.args.attempts and state.attempts + state.in_flight >= self.args.attempts):
                 continue
-            if state.review_hints:
-                strategy = strategies.REVIEW
-                custom = state.review_hints.pop(0)
+            if state.custom:
+                custom = state.custom.pop(0)
+                mode = self.args.hint_mode or ('benchmark' if self.args.focus == 'TL' else 'input')
+                strategy = strategies.REVIEW_MODES[mode]
+            elif state.review_hints:
+                strategy, custom = state.review_hints.pop(0)
             else:
-                custom = state.custom.pop(0) if state.custom else None
+                custom = None
                 strategy = strategies.choose(state.pair, self.rng, (), state.recent, self.args.focus)
             state.recent.append(strategy.key)
             return ('attempt', state, strategy, custom)
@@ -637,7 +666,8 @@ class Hunt:
 
     def review_job(self, state):
         started = time.monotonic()
-        cache = self.campaign / 'hunt' / f'review-v2-{state.pair.id}-{history.check_id(state.pair, b"", {})[:12]}.json'
+        digest = history.check_id(state.pair, b'', {'review_version': REVIEW_CACHE_VERSION})[:12]
+        cache = self.campaign / 'hunt' / f'review-{state.pair.id}-{digest}.json'
         if cache.is_file():
             return Outcome('review', state.pair.id, findings=json.loads(cache.read_text(encoding='utf-8')),
                            reason='из кэша')
@@ -662,9 +692,8 @@ class Hunt:
                 return                                    # rate limited: review again later
             state.findings = outcome.findings
             for finding in outcome.findings:
-                state.review_hints.append(
-                    f'{strategies.REVIEW.prompt} Строка {finding["line"]}: {finding["explanation"]}. '
-                    'Сравни выводы двух нормально завершающихся программ на маленьком допустимом входе.')
+                strategy = strategies.REVIEW_MODES.get(finding.get('test_mode'), strategies.REVIEW)
+                state.review_hints.append((strategy, f'Строка {finding["line"]}: {finding["explanation"]}'))
             what = f'{len(outcome.findings)} подозрительных мест' if outcome.findings else 'замечаний нет'
             extra = f' ({outcome.reason})' if outcome.reason else ''
             self.console.line(f'{state.pair.id:<5} ревью: {what}{extra}')
@@ -673,9 +702,11 @@ class Hunt:
             return
         state.in_flight -= 1
         if outcome.kind == 'rate_limited':
-            state.recent.pop() if state.recent else None
-            if job[2] == strategies.REVIEW:
-                state.review_hints.insert(0, job[3])
+            if job[2].key in state.recent:
+                offset = state.recent[::-1].index(job[2].key)
+                state.recent.pop(len(state.recent) - offset - 1)
+            if job[3]:
+                state.review_hints.insert(0, (job[2], job[3]))
             self.stats['rate_limited'] += 1
             self.console.line(f'{state.pair.id:<5} сервер Qwen перегружен (429/5xx), {outcome.reason}; попытка повторится')
             return
@@ -871,6 +902,8 @@ def parser():
     root.add_argument('--minutes', type=float, default=0, help='общий лимит времени, 0 — без лимита')
     root.add_argument('--focus', choices=strategies.KINDS, help='искать в основном WA, TL или RE')
     root.add_argument('--hint', action='append', default=[], help='своя подсказка; используется первой, можно несколько')
+    root.add_argument('--hint-mode', choices=strategies.REVIEW_MODES,
+                      help='тип входа для своих подсказок: один вход, генератор, серия или замер')
     root.add_argument('--temperature', type=float, default=0.8, help='разнообразие ответов Qwen (по умолчанию 0.8)')
     root.add_argument('--timeout', type=float, default=150, help='таймаут одного запроса к Qwen, с')
     root.add_argument('--seed', type=int, help='seed выбора стратегий для воспроизводимости')

@@ -131,19 +131,30 @@ def parse_completion(raw, response_format='input'):
         details.append('обёртка Markdown')
         opening, _, remainder = body.partition('\n')
         payload, separator, closing = remainder.rpartition('\n')
-        if not FENCE_OPEN.fullmatch(opening.rstrip('\r')) or not separator or closing.strip() != '```':
-            raise error('сообщение', 'ожидался один завершённый блок JSON')
+        opening = opening.rstrip()
+        plain_fence = response_format == 'plain' and opening.lower() in ('```text', '```plain')
+        if not (FENCE_OPEN.fullmatch(opening) or plain_fence) or not separator or closing.strip() != '```':
+            raise error('сообщение', 'ожидался один завершённый блок ответа')
         body = payload
 
     if response_format == 'plain':
+        if body.lstrip().startswith('{'):
+            return parse_completion(raw, 'input')
         parsed = re.fullmatch(
-            r'HYPOTHESIS: ([^\n]+)\nREFERENCE: ([^\n]+)\nSOLUTION: ([^\n]+)\nBEGIN_INPUT\n(.*?)\nEND_INPUT',
-            body.replace('\r\n', '\n'), re.DOTALL)
+            r'((?:(?:HYPOTHESIS|REFERENCE|SOLUTION):[^\r\n]*\r?\n)*)'
+            r'BEGIN_INPUT\r?\n(.*?)\r?\nEND_INPUT', body, re.DOTALL)
         if not parsed:
-            raise error('кандидат', 'ожидались гипотеза, два прогноза и блок BEGIN_INPUT/END_INPUT')
-        idea, reference, solution, data = parsed.groups()
+            raise error('кандидат', 'ожидался блок BEGIN_INPUT/END_INPUT')
+        header, data = parsed.groups()
+        if re.search(r'(?m)^(?:BEGIN_INPUT|END_INPUT)\r?$', data):
+            raise error('кандидат', 'ожидался ровно один блок входа')
+        predictions = dict(line.split(':', 1) for line in header.split('\n')[:-1])
+        idea = predictions.get('HYPOTHESIS', '').strip() or 'Qwen вернул вход без пояснения'
+        if predictions.get('REFERENCE') and predictions.get('SOLUTION'):
+            idea = (f'Прогноз: reference={predictions["REFERENCE"].strip()}; '
+                    f'solution={predictions["SOLUTION"].strip()}. {idea}')
         try:
-            return data.encode(), f'Прогноз: reference={reference}; solution={solution}. {idea}'
+            return data.encode(), idea
         except UnicodeError:
             raise error('кандидат', 'поле не кодируется в UTF-8') from None
 
@@ -170,8 +181,11 @@ def parse_completion(raw, response_format='input'):
         if not isinstance(findings, list):
             raise error('ревью', 'ожидался список findings')
         for finding in findings:
-            if not isinstance(finding, dict) or finding.keys() != {'line', 'explanation', 'fix'}:
-                raise error('ревью', 'ожидались поля line, explanation и fix')
+            required = {'line', 'explanation', 'fix'}
+            if not isinstance(finding, dict) or not required <= finding.keys() <= required | {'test_mode'}:
+                raise error('ревью', 'ожидались поля line, explanation, fix и опциональный test_mode')
+            if finding.get('test_mode', 'input') not in ('input', 'generator', 'stress', 'benchmark'):
+                raise error('ревью', 'неизвестный test_mode')
             if type(finding['line']) is not int or finding['line'] < 1:
                 raise error('ревью', 'номер строки должен быть положительным целым числом')
             for field in ('explanation', 'fix'):
@@ -333,7 +347,14 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format, focus='ans
             'Верни только JSON-объект со списком findings. Каждая находка содержит '
             'line (номер строки solution_source начиная с 1), explanation (причина ошибки) '
             'и fix (минимальная правка). Если ошибок не нашлось, верни пустой список. '
+            'Если hint просит выбрать test_mode, добавь это поле к каждой находке. '
             'Не генерируй входы, сценарии воспроизведения или исполняемый код.'
+        )
+    elif focus == 'timing':
+        instructions = (
+            'Сформируй корректный вход для проверки времени вычисления двух олимпиадных алгоритмов. '
+            'Выбери допустимую структуру, на которой решение многократно повторяет дорогую операцию, '
+            'а эталон обрабатывает её быстрее. Обе программы должны вычислять один математический ответ. '
         )
     elif focus == 'resources':
         instructions = (
@@ -348,25 +369,29 @@ def _complete(pair, mock, timeout, max_tokens, hint, response_format, focus='ans
             'Проверь математическую гипотезу о различии двух алгоритмов на этом входе. '
         )
     if response_format == 'generator':
+        purpose = {
+            'timing': 'Обоснуй разницу в объёме вычислений и почему эталон справится. ',
+            'resources': 'Эталон должен уложиться в лимиты на этом входе. ',
+        }.get(focus, 'Проверяй математическую корректность вывода. ')
         instructions += (
             'Верни единственный JSON-объект. Заполняй поля строго по порядку. '
             'Форма ответа: {"hypotheses":["текст гипотезы"],"selected":1,'
             '"hypothesis":"план проверки","generator":"print(42)"}. Это пример формы, число замени по задаче. '
             'Сначала hypotheses: массив из 1–3 непустых JSON-строк с различными гипотезами о математическом '
             'результате на допустимых данных. Для каждой назови свойство входа и конкретное '
-            'различие в вычислениях эталона и решения. Учитывай hint и предыдущие попытки. '
+            'различие в вычислениях эталона и решения. Если hint уже содержит конкретную гипотезу, '
+            'достаточно обосновать её одну. Учитывай предыдущие попытки. '
             'Затем selected: номер наиболее обоснованной гипотезы, начиная с 1. '
             'Затем hypothesis: краткий план проверки выбранной гипотезы, обоснование '
             'допустимости и ожидаемый результат. Учитывай погрешность и альтернативные '
-            'допустимые ответы. ' + ('Цель — таймаут или ошибка выполнения решения; эталон должен уложиться в лимиты. '
-                                     if focus == 'resources' else
-                                     'Проверяй смысл ответа, а не сбои, таймауты или ресурсы. ') +
+            'допустимые ответы. ' + purpose +
             'Только затем generator: реализуй вход с указанным свойством для выбранной гипотезы. '
             'В generator помести исполняемый исходник Python 3 без обёртки Markdown. '
             'Используй только стандартную библиотеку. Скрипт должен без stdin, аргументов '
             'и внешних файлов детерминированно напечатать в stdout ровно один полный вход. '
             'Обязательно вызови print(...) или sys.stdout.write(...); голое значение в скрипте ничего не печатает. '
-            'При использовании random задай фиксированный seed. Размер входа до 15 МиБ. '
+            'Если hint просит разные seed, используй random без вызова seed: его задаст харнесс. '
+            'Для одиночной генерации задай фиксированный seed. Размер входа до 15 МиБ. '
             'В hypothesis объясни допустимость входа и ожидаемое различие алгоритмов.'
         )
     elif response_format == 'plain':

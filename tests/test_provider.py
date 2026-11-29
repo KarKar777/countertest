@@ -33,6 +33,13 @@ class ProviderFormatTests(unittest.TestCase):
         with self.assertRaises(ProviderError):
             parse_completion(completion(prefix + '0'), 'plain')
 
+    def test_plain_accepts_unique_input_when_model_omits_predictions(self):
+        raw = completion('```text\r\nBEGIN_INPUT\r\n0\r\n\r\nEND_INPUT\r\n```')
+        self.assertEqual(parse_completion(raw, 'plain')[0], b'0\r\n')
+        self.assertEqual(parse_completion(completion(ANSWER), 'plain')[0], b'  2\n')
+        with self.assertRaises(ProviderError):
+            parse_completion(completion('BEGIN_INPUT\n1\nEND_INPUT\nBEGIN_INPUT\n2\nEND_INPUT'), 'plain')
+
     def test_extracts_exact_candidate_from_known_wrappers(self):
         expected = (b'  2\n', 'разница')
         self.assertEqual(parse_completion(completion(ANSWER)), expected)
@@ -152,6 +159,13 @@ class ProviderFormatTests(unittest.TestCase):
                         '{"findings":[{"line":1,"explanation":"x","fix":" "}]}']:
             with self.subTest(content=content), self.assertRaises(ProviderError):
                 parse_completion(completion(content), 'review')
+
+    def test_review_supports_optional_test_mode(self):
+        finding = {'line': 1, 'explanation': 'condition', 'fix': 'change', 'test_mode': 'benchmark'}
+        self.assertEqual(parse_completion(completion(json.dumps({'findings': [finding]})), 'review'), [finding])
+        finding['test_mode'] = 'unknown'
+        with self.assertRaisesRegex(ProviderError, 'test_mode'):
+            parse_completion(completion(json.dumps({'findings': [finding]})), 'review')
 
     def test_cli_stores_safe_diagnostic_without_network(self):
         response = completion(f'{SECRET_FIXTURE} invalid JSON', finish_reason='length')

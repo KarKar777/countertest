@@ -1,4 +1,5 @@
 import argparse
+import ast
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -103,6 +104,9 @@ def run_generator(source):
     if result.status != 'ok':
         raise provider.ProviderError(f'Генератор завершился со статусом {result.status}')
     if not result.stdout:
+        body = ast.parse(source).body
+        if len(body) == 1 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+            raise provider.ProviderError('Qwen вернул литерал вместо генератора: нужен вызов print или sys.stdout.write')
         raise provider.ProviderError('Генератор вернул пустой stdout')
     return result.stdout
 

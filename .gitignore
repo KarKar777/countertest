@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+*.sqlite3*
+# Ключ команды и локальные секреты (client.py читает .secrets/participant.token)
+.secrets/
+*.token
+.env
+# Локальный мусор и копии материалов, которые уже лежат в private/problems.zip
+.DS_Store
+problems/
+*.pdf
+local/
+
+# Локальная кампания, архивы и копии конкурсных материалов
+campaign/
+.harness/
+.hack/
+private/
+*.in
+*.zip

@@ -1,0 +1,10 @@
+.git
+.harness
+local
+private
+campaign
+*.pdf
+
+.secrets
+*.token
+.env

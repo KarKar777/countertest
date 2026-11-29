@@ -1,0 +1,128 @@
+"""Hunt engine with a fake Qwen on synthetic tasks; nothing reaches the real API."""
+import io
+import json
+from pathlib import Path
+import random
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from harness import hunt, provider, runner, strategies
+from harness.source import Archive
+
+
+def make_archive(path):
+    with ZipFile(path, 'w') as z:
+        for task in ('1', '2'):
+            z.writestr(f'{task}/statement.md', 'На входе одно целое n от 1 до 10. Выведите 2*n.\n')
+            z.writestr(f'{task}/{task}-correct.py', 'print(2 * int(input()))\n')
+        z.writestr('1/1-1.py', 'print(int(input()) + 1)\n')      # wrong unless n == 1
+        z.writestr('2/2-1.py', 'print(2 * int(input()))\n')      # correct: never hacked
+
+
+class HuntTest(unittest.TestCase):
+    def setUp(self):
+        try:
+            runner.Sandbox()
+        except runner.Unavailable as error:
+            self.skipTest(str(error))
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.archive = self.root / 'problems.zip'
+        make_archive(self.archive)
+        self.client = self.root / 'client.py'
+        self.client.write_text('import sys\nprint("{\\"id\\": \\"x\\"}")\n')
+        for name, value in (('judged_hacked', lambda: set()), ('PROJECT', self.root)):
+            patcher = patch(f'harness.hunt.{name}', value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_hunt(self, *extra, generate=None, ask=None):
+        args = hunt.parser().parse_args(['--archive', str(self.archive), '--state', str(self.root / 'campaign'),
+                                         '--workers', '3', '--attempts', '4', '--seed', '1', '--no-review',
+                                         *extra])
+        args.archive, args.state = Path(args.archive), Path(args.state)
+        args.state.mkdir(parents=True, exist_ok=True)
+        out = io.StringIO()
+        with patch('harness.provider.generate', generate or self.fake_generate), \
+                patch('harness.provider.ask_json', ask or (lambda *a, **k: {'valid': True, 'reason': 'n в [1, 10]'})), \
+                redirect_stdout(out):
+            code = hunt.Hunt(args).run()
+        return code, out.getvalue()
+
+    @staticmethod
+    def fake_generate(pair, mock, timeout, max_tokens, hint, response_format='input', **options):
+        if response_format == 'generator':
+            return b'print(3)', 'генератор печатает 3'
+        return b'5\n', 'n=5: ответ 10, решение даст 6'
+
+    def test_finds_confirms_and_reports(self):
+        code, text = self.run_hunt()
+        self.assertEqual(code, 0)
+        self.assertRegex(text, r'1-1 +✔ ПОДТВЕРЖДЁН')
+        self.assertIn('2-1   не найден', text)
+        review = json.loads((self.root / 'campaign' / 'review-hunt.json').read_text())
+        self.assertEqual([c['pair'] for c in review['checks']], ['1-1'])
+        rows = [json.loads(line) for line in (self.root / 'campaign/hunt/attempts.jsonl').read_text().splitlines()]
+        self.assertEqual(sum(row['pair'] == '2-1' for row in rows), 4)
+
+    def test_second_run_skips_found_pair_and_submits(self):
+        self.run_hunt()
+        code, text = self.run_hunt('--submit', '--submit-interval', '0', '2-1', '1-1')
+        self.assertIn('1-1   пропуск — подтверждённый контртест уже есть', text)
+        self.assertIn('ОТПРАВКА: 1 пар (1-1) → принято', text)
+
+    def test_agent_rejection_keeps_searching(self):
+        code, text = self.run_hunt('1-1', ask=lambda *a, **k: {'valid': False, 'reason': 'n вне диапазона'})
+        self.assertIn('✘ отклонён: Агент-валидатор: n вне диапазона', text)
+        self.assertIn('1-1   не найден', text)
+
+    def test_rate_limit_and_format_errors(self):
+        calls = []
+
+        def flaky(pair, mock, timeout, max_tokens, hint, response_format='input', **options):
+            calls.append(hint)
+            if len(calls) == 1:
+                raise provider.ProviderError('HTTP 429: квота/лимит запросов')
+            if len(calls) == 2:
+                raise provider.CompletionFormatError('битый JSON')
+            return self.fake_generate(pair, mock, timeout, max_tokens, hint, response_format)
+
+        with patch('harness.hunt.RATE_LIMIT_PAUSE', (0,)):
+            code, text = self.run_hunt('1-1', '--workers', '1', generate=flaky)
+        self.assertIn('лимит запросов Qwen (429)', text)
+        self.assertIn('плохой ответ Qwen', text)
+        self.assertIn('✔ ПОДТВЕРЖДЁН', text)
+        # The failed attempt is described to Qwen in the next prompt.
+        self.assertIn('Предыдущие попытки', calls[-1])
+
+    def test_fatal_auth_error_stops(self):
+        def denied(*a, **k):
+            raise provider.ProviderError('HTTP 401: авторизация')
+        code, text = self.run_hunt('1-1', generate=denied)
+        self.assertEqual(code, 1)
+        self.assertIn('ОСТАНОВКА: HTTP 401', text)
+
+
+class StrategyTest(unittest.TestCase):
+    def test_choice_covers_all_kinds_and_honours_focus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / 'a.zip'
+            make_archive(archive)
+            pair = Archive(archive).pair('1-1')
+        rng = random.Random(0)
+        kinds = {strategies.choose(pair, rng).kind for _ in range(300)}
+        self.assertEqual(kinds, {'WA', 'TL', 'RE'})
+        focused = [strategies.choose(pair, rng, focus='TL').kind for _ in range(300)]
+        self.assertGreater(focused.count('TL') / len(focused), 0.6)
+        recent = ['diff', 'trace', 'min']
+        self.assertTrue(all(strategies.choose(pair, rng, recent=recent).key not in recent for _ in range(100)))
+
+
+if __name__ == '__main__':
+    unittest.main()

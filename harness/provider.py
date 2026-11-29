@@ -1,0 +1,368 @@
+"""Use the organizers' OpenAI-compatible API for generation and code review."""
+import ipaddress
+import json
+import os
+import re
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+
+MODEL = 'Qwen/Qwen3-Coder-Next'
+OFFICIAL_HOST = 'hack-contest.hse-hack-club.ru'
+RESPONSE_FORMATS = ('input', 'generator')
+BODY_LIMIT = 2 * 1024**2
+DEFAULT_TOKEN_FILE = Path('.secrets/participant.token')
+FINISH_REASONS = ('stop', 'length', 'content_filter', 'tool_calls', 'function_call')
+FENCE_OPEN = re.compile(r'```(?:json)?[ 	]*', re.IGNORECASE)
+
+
+class ProviderError(ValueError):
+    pass
+
+
+class CompletionFormatError(ProviderError):
+    """The model returned content that cannot be used for this request."""
+
+
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def validate_endpoint(mock):
+    default = '' if mock else f'https://{OFFICIAL_HOST}'
+    base = urlsplit(os.environ.get('QWEN_BASE_URL') or default)
+    if not base.netloc or base.username is not None or base.password is not None or base.query or base.fragment:
+        raise ProviderError('Укажите адрес API в QWEN_BASE_URL')
+    if mock:
+        try:
+            loopback = ipaddress.ip_address(base.hostname).is_loopback
+        except ValueError:
+            loopback = base.hostname == 'localhost'
+        if not loopback or base.scheme not in ('http', 'https'):
+            raise ProviderError('Подставной API допускает только loopback')
+    elif base.scheme != 'https' or base.hostname != OFFICIAL_HOST or base.port not in (None, 443):
+        raise ProviderError(f'Для ключа команды нужен официальный HTTPS origin {OFFICIAL_HOST}')
+    path = base.path.rstrip('/')
+    if not path.endswith('/v1'):
+        path += '/v1'
+    return urlunsplit((base.scheme, base.netloc, path + '/chat/completions', '', ''))
+
+
+class DuplicateKey(ValueError):
+    pass
+
+
+def unique_object(fields):
+    parsed = {}
+    for key, value in fields:
+        if key in parsed:
+            raise DuplicateKey
+        parsed[key] = value
+    return parsed
+
+
+def reject_constant(_literal):
+    raise ValueError
+
+
+def parse_completion(raw, response_format='input'):
+    # Diagnostics use shape and offsets only. The response can mirror request data.
+    details = [f'байт={len(raw)}']
+
+    def error(stage, cause):
+        error_type = ProviderError if stage == 'ответ API' else CompletionFormatError
+        return error_type(f"Ответ Qwen не разобран на этапе «{stage}» ({', '.join(details)}). Причина — {cause}.")
+
+    def read_json(value, stage):
+        try:
+            # Some models put literal line breaks inside a quoted stdin string.
+            multiline = stage == 'кандидат' and response_format == 'input'
+            if multiline and re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', value):
+                raise ValueError
+            return json.loads(value, strict=not multiline, object_pairs_hook=unique_object,
+                              parse_constant=reject_constant)
+        except DuplicateKey:
+            raise error(stage, 'повторяющийся ключ JSON') from None
+        except json.JSONDecodeError as failure:
+            raise error(stage, f'ошибка JSON в строке {failure.lineno}, столбец {failure.colno}') from None
+        except (ValueError, RecursionError):
+            raise error(stage, 'некорректный JSON') from None
+
+    envelope = read_json(raw, 'ответ API')
+    choices = envelope.get('choices') if isinstance(envelope, dict) else None
+    if not isinstance(choices, list):
+        raise error('ответ API', 'отсутствует список choices')
+    details.append(f'choices={len(choices)}')
+    if len(choices) != 1 or not isinstance(choices[0], dict):
+        raise error('ответ API', 'ожидался один вариант ответа')
+    choice = choices[0]
+    finish = choice.get('finish_reason')
+    if finish in FINISH_REASONS:
+        details.append(f'finish_reason={finish}')
+    message = choice.get('message')
+    if not isinstance(message, dict):
+        raise error('сообщение', 'отсутствует объект message')
+    content = message.get('content')
+    if not isinstance(content, str):
+        kind = type(content).__name__ if 'content' in message else 'отсутствует'
+        raise error('сообщение', f'ожидался текст в content, тип={kind}')
+    details.append(f'символов content={len(content)}')
+    if message.get('reasoning_content'):
+        details.append('отдельное поле reasoning')
+    body = content.strip()
+    if body.startswith('<think>'):
+        details.append('обёртка think')
+        reasoning, close, body = body[len('<think>'):].partition('</think>')
+        if not close or '<think>' in reasoning:
+            raise error('сообщение', 'незавершённая или вложенная обёртка think')
+        body = body.strip()
+    if body.startswith('```'):
+        details.append('обёртка Markdown')
+        opening, _, remainder = body.partition('\n')
+        payload, separator, closing = remainder.rpartition('\n')
+        if not FENCE_OPEN.fullmatch(opening.rstrip('\r')) or not separator or closing.strip() != '```':
+            raise error('сообщение', 'ожидался один завершённый блок JSON')
+        body = payload
+
+    if response_format == 'self_hint':
+        proposal = read_json(body, 'подсказка')
+        if not isinstance(proposal, dict) or set(proposal) != {'hint'}:
+            raise error('подсказка', 'ожидался объект с полем hint')
+        hint = proposal['hint']
+        if hint is None:
+            return None
+        if not isinstance(hint, str) or not hint.strip():
+            raise error('подсказка', 'ожидалась непустая строка или null')
+        try:
+            hint.encode('utf-8')
+        except UnicodeError:
+            raise error('подсказка', 'поле hint не кодируется в UTF-8') from None
+        return hint.strip()
+
+    if response_format == 'review':
+        review = read_json(body, 'ревью')
+        if not isinstance(review, dict) or review.keys() != {'findings'}:
+            raise error('ревью', 'ожидался объект с полем findings')
+        findings = review['findings']
+        if not isinstance(findings, list):
+            raise error('ревью', 'ожидался список findings')
+        for finding in findings:
+            if not isinstance(finding, dict) or finding.keys() != {'line', 'explanation', 'fix'}:
+                raise error('ревью', 'ожидались поля line, explanation и fix')
+            if type(finding['line']) is not int or finding['line'] < 1:
+                raise error('ревью', 'номер строки должен быть положительным целым числом')
+            for field in ('explanation', 'fix'):
+                value = finding[field]
+                if not isinstance(value, str) or not value.strip():
+                    raise error('ревью', f'поле {field} должно содержать непустой текст')
+                try:
+                    value.encode('utf-8')
+                except UnicodeError:
+                    raise error('ревью', f'поле {field} не кодируется в UTF-8') from None
+        return findings
+
+    candidate = read_json(body, 'кандидат')
+    if not isinstance(candidate, dict):
+        raise error('кандидат', 'ожидался объект JSON')
+    other_format = 'generator' if response_format == 'input' else 'input'
+    if other_format in candidate:
+        raise error('кандидат', f'поле {other_format} не ожидается в режиме {response_format}')
+    data, hypothesis = candidate.get(response_format), candidate.get('hypothesis')
+    if response_format == 'input' and set(candidate) == {'input'} and isinstance(data, str) and data.strip():
+        hypothesis = 'Qwen вернул вход без пояснения'
+    if not isinstance(data, str) or not isinstance(hypothesis, str) or not hypothesis.strip():
+        raise error('кандидат', f'ожидались строки {response_format} и hypothesis с непустой гипотезой')
+    if response_format == 'generator':
+        if list(candidate) != ['hypotheses', 'selected', 'hypothesis', 'generator']:
+            raise error('генератор', 'ожидались поля hypotheses, selected, hypothesis, generator в таком порядке')
+        options = candidate['hypotheses']
+        if isinstance(options, str):
+            options = [options]
+        if not isinstance(options, list):
+            raise error('генератор', f'hypotheses: ожидался список, получен {type(options).__name__}')
+        if not 1 <= len(options) <= 3:
+            raise error('генератор', f'hypotheses: получено элементов {len(options)}, ожидалось 1–3')
+        proposals = []
+        for index, item in enumerate(options, 1):
+            if isinstance(item, dict):
+                # Some completions separate the claim and its justification into fields.
+                parts = [f'{key}: {value.strip()}' for key, value in item.items()
+                         if key not in ('id', 'index', 'number') and isinstance(value, str) and value.strip()]
+                item = ' | '.join(parts)
+            if not isinstance(item, str) or not item.strip():
+                raise error('генератор', f'hypotheses[{index - 1}]: отсутствует текст гипотезы')
+            proposals.append(f'{index}. {item.strip()}')
+        selected = candidate['selected']
+        if type(selected) is not int or not 1 <= selected <= len(options):
+            raise error('генератор', 'selected должен указывать номер предложенной гипотезы начиная с 1')
+        if not data.strip():
+            raise error('кандидат', 'ожидался непустой генератор')
+        hypothesis = '\n'.join([*proposals, f'Выбрана №{selected}. {hypothesis.strip()}'])
+    try:
+        hypothesis.encode('utf-8')
+        return data.encode('utf-8'), hypothesis.strip()
+    except UnicodeError:
+        raise error('кандидат', 'поле не кодируется в UTF-8') from None
+
+
+def generate(pair, mock, timeout, max_tokens, hint, response_format='input', *, focus='answer',
+             temperature=None):
+    """focus='resources' asks for a time-limit or runtime-error input instead of a wrong answer."""
+    return _complete(pair, mock, timeout, max_tokens, hint, response_format, focus, temperature)
+
+
+def suggest_hint(pair, hint):
+    return _complete(pair, False, 90, 1024, hint, 'self_hint')
+
+
+def review(pair, mock, timeout, max_tokens, hint):
+    return _complete(pair, mock, timeout, max_tokens, hint, 'review')
+
+
+def ask_json(instructions, content, *, mock=False, timeout=90, max_tokens=1024, temperature=None):
+    """One free-form request whose answer must be a JSON object (used by helper agents)."""
+    url = validate_endpoint(mock)
+    payload = {'model': MODEL, 'max_tokens': max_tokens, 'stream': False,
+               'messages': [{'role': 'system', 'content': instructions},
+                            {'role': 'user', 'content': content}]}
+    if temperature is not None:
+        payload['temperature'] = temperature
+    raw = _post(url, _key(mock), payload, timeout)
+    try:
+        message = json.loads(raw)['choices'][0]['message']['content']
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise ProviderError('Ответ API не содержит сообщения') from None
+    body = (message or '').strip()
+    if body.startswith('<think>'):
+        body = body.partition('</think>')[2].strip()
+    start, end = body.find('{'), body.rfind('}')
+    if start < 0 or end < start:
+        raise CompletionFormatError('Ответ агента не содержит JSON-объекта')
+    try:
+        answer = json.loads(body[start:end + 1], strict=False)
+    except ValueError:
+        raise CompletionFormatError('Ответ агента содержит некорректный JSON') from None
+    if not isinstance(answer, dict):
+        raise CompletionFormatError('Ответ агента не является JSON-объектом')
+    return answer
+
+
+def _key(mock):
+    key = 'mock' if mock else os.environ.get('QWEN_API_KEY') or os.environ.get('HACK_TOKEN')
+    # Same lookup order as the official client.py: HACK_TOKEN_FILE, then .secrets/participant.token.
+    token_file = os.environ.get('HACK_TOKEN_FILE') or (DEFAULT_TOKEN_FILE if DEFAULT_TOKEN_FILE.is_file() else '')
+    if not key and token_file:
+        try:
+            key = Path(token_file).read_text(encoding='utf-8').strip()
+        except (OSError, UnicodeError):
+            raise ProviderError('Не удалось прочитать файл ключа команды') from None
+    if not key:
+        raise ProviderError('Не задан QWEN_API_KEY, HACK_TOKEN, HACK_TOKEN_FILE или .secrets/participant.token')
+    if any(not 33 <= ord(character) <= 126 for character in key):
+        raise ProviderError('Ключ команды содержит недопустимые символы')
+    return key
+
+
+def _post(url, key, payload, timeout):
+    request = Request(url, data=json.dumps(payload, ensure_ascii=False).encode(), headers={
+        'Authorization': 'Bearer ' + key,
+        'Content-Type': 'application/json',
+    })
+    opener = build_opener(ProxyHandler({}), NoRedirects())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(BODY_LIMIT + 1)
+        if len(raw) > BODY_LIMIT:
+            raise ProviderError('Ответ превышает лимит размера')
+    except HTTPError as error:
+        with error:
+            condition = {401: 'авторизация', 403: 'доступ', 429: 'квота/лимит запросов'}.get(error.code, 'ошибка API')
+        raise ProviderError(f'HTTP {error.code}: {condition}') from None
+    except (TimeoutError, OSError, URLError) as error:
+        raise ProviderError(f'Связь с API недоступна: {type(error).__name__}') from None
+    return raw
+
+
+def _complete(pair, mock, timeout, max_tokens, hint, response_format, focus='answer', temperature=None):
+    url = validate_endpoint(mock)
+    key = _key(mock)
+    prompt = json.dumps({
+        'pair': pair.id,
+        'statement': pair.statement,
+        'reference_source': pair.reference.decode('utf-8'),
+        'solution_source': pair.candidate.decode('utf-8'),
+        'hint': hint,
+        'response_format': response_format,
+    }, ensure_ascii=False)
+    if response_format == 'self_hint':
+        instructions = (
+            'Изучи условие и сравни математические результаты двух алгоритмов. Предложи свою короткую '
+            'идею проверки корректности на небольшом допустимом входе, учитывая общий ориентир '
+            'и ранее проверенные входы. Назови свойство данных и способ независимо определить '
+            'правильный ответ. Рассматривай только нормально завершающиеся вычисления. '
+            'Верни JSON {"hint":"твоя идея"} либо {"hint":null}, если отдельной идеи нет.'
+        )
+    elif response_format == 'review':
+        instructions = (
+            'Проведи статическое ревью solution_source по условию задачи. '
+            'Сверь размеры массивов, выражения индексации и границы циклов '
+            'с допустимыми значениями из условия. Проверь также логику и типы данных. '
+            'Верни только JSON-объект со списком findings. Каждая находка содержит '
+            'line (номер строки solution_source начиная с 1), explanation (причина ошибки) '
+            'и fix (минимальная правка). Если ошибок не нашлось, верни пустой список. '
+            'Не генерируй входы, сценарии воспроизведения или исполняемый код.'
+        )
+    elif focus == 'resources':
+        instructions = (
+            'Сформируй один корректный вход по формату и ограничениям задачи. '
+            'Цель — превышение лимита времени или ошибка выполнения в solution_source '
+            '(выход за границы массива, переполнение стека, деление на ноль), '
+            'при этом reference_source обязан уложиться в лимиты и завершиться корректно. '
+        )
+    else:
+        instructions = (
+            'Сформируй один корректный вход по формату и ограничениям задачи. '
+            'Проверь математическую гипотезу о различии двух алгоритмов на этом входе. '
+        )
+    if response_format == 'generator':
+        instructions += (
+            'Верни единственный JSON-объект. Заполняй поля строго по порядку. '
+            'Форма ответа: {"hypotheses":["текст гипотезы"],"selected":1,'
+            '"hypothesis":"план проверки","generator":"print(42)"}. Это пример формы, число замени по задаче. '
+            'Сначала hypotheses: массив из 1–3 непустых JSON-строк с различными гипотезами о математическом '
+            'результате на допустимых данных. Для каждой назови свойство входа и конкретное '
+            'различие в вычислениях эталона и решения. Учитывай hint и предыдущие попытки. '
+            'Затем selected: номер наиболее обоснованной гипотезы, начиная с 1. '
+            'Затем hypothesis: краткий план проверки выбранной гипотезы, обоснование '
+            'допустимости и ожидаемый результат. Учитывай погрешность и альтернативные '
+            'допустимые ответы. ' + ('Цель — таймаут или ошибка выполнения решения; эталон должен уложиться в лимиты. '
+                                     if focus == 'resources' else
+                                     'Проверяй смысл ответа, а не сбои, таймауты или ресурсы. ') +
+            'Только затем generator: реализуй вход с указанным свойством для выбранной гипотезы. '
+            'В generator помести исполняемый исходник Python 3 без обёртки Markdown. '
+            'Используй только стандартную библиотеку. Скрипт должен без stdin, аргументов '
+            'и внешних файлов детерминированно напечатать в stdout ровно один полный вход. '
+            'Обязательно вызови print(...) или sys.stdout.write(...); голое значение в скрипте ничего не печатает. '
+            'При использовании random задай фиксированный seed. Размер входа до 15 МиБ. '
+            'В hypothesis объясни допустимость входа и ожидаемое различие алгоритмов.'
+        )
+    elif response_format == 'input':
+        instructions += (
+            'Верни только JSON-объект со строками input и hypothesis. '
+            'Поле input должно содержать точное содержимое входного файла.'
+        )
+    payload = {
+        'model': MODEL,
+        'messages': [
+            {'role': 'system', 'content': instructions},
+            {'role': 'user', 'content': prompt},
+        ],
+        'max_tokens': max_tokens,
+        'stream': False,
+    }
+    if temperature is not None:
+        payload['temperature'] = temperature
+    return parse_completion(_post(url, key, payload, timeout), response_format)

@@ -222,7 +222,7 @@ def build_hint(state, strategy, custom):
         number = finding.get('line', 0)
         code = lines[number - 1].strip() if 0 < number <= len(lines) else ''
         parts.append(f'Находка: строка {number} `{code[:120]}` — {finding.get("explanation", "")[:200]}')
-    tried = list(dict.fromkeys(e['input'] for e in state.log if e.get('input')))[-5:]
+    tried = list(dict.fromkeys(e['input'] for e in state.log if e.get('input')))[-8:]
     if tried:
         parts.append('Не ломают решение: ' + json.dumps(tried, ensure_ascii=False))
     ideas = [f'{e["label"]}: {" ".join(e["hypothesis"].split())[:80]}' for e in state.log[-3:] if e.get('hypothesis')]
@@ -384,7 +384,20 @@ class Hunt:
                 state.done, state.note = 'found', 'подтверждённый контртест уже есть в истории'
         self.refresh_hacked(states, force=True)
         self.recheck_pending(states)
+        self.load_tried(states)
         return states
+
+    def load_tried(self, states):
+        """Small inputs already checked in earlier runs, so Qwen is told not to repeat them."""
+        if not (self.campaign / 'history.sqlite3').is_file():
+            return
+        with history.connect(self.campaign) as db:
+            for key, state in states.items():
+                rows = db.execute('SELECT input FROM checks WHERE pair = ? AND length(input) <= ? '
+                                  'ORDER BY started DESC LIMIT 5', (key, SMALL_INPUT)).fetchall()
+                for (data,) in reversed(rows):
+                    state.log.append({'label': 'история', 'verdict': 'проверено', 'hypothesis': '',
+                                      'input': data.decode('utf-8', errors='replace')})
 
     def recheck_pending(self, states):
         """Re-run unconfirmed live-Qwen candidates with today's validators and checkers."""

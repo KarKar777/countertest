@@ -26,6 +26,10 @@ class CompletionFormatError(ProviderError):
     """The model returned content that cannot be used for this request."""
 
 
+class TruncatedCompletion(CompletionFormatError):
+    """An unusable completion that reached the model output limit."""
+
+
 class NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -72,8 +76,12 @@ def parse_completion(raw, response_format='input'):
     # Diagnostics use shape and offsets only. The response can mirror request data.
     details = [f'байт={len(raw)}']
 
+    finish = None
+
     def error(stage, cause):
         error_type = ProviderError if stage == 'ответ API' else CompletionFormatError
+        if error_type is CompletionFormatError and finish == 'length':
+            error_type = TruncatedCompletion
         return error_type(f"Ответ Qwen не разобран на этапе «{stage}» ({', '.join(details)}). Причина — {cause}.")
 
     def read_json(value, stage):

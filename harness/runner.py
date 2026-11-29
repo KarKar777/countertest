@@ -23,9 +23,8 @@ from time import monotonic
 
 
 OUTPUT_LIMIT = 1024 * 1024
-LINUX_VERSION = 'bwrap-seccomp-6'
-# C++17 first (as before); C++20 only if the source needs it, e.g. aggregate init with ().
-CXX_STANDARDS = ('c++17', 'c++20')
+LINUX_VERSION = 'bwrap-seccomp-7'
+CXX_FLAGS = ('-std=c++17', '-O2', '-pipe', '-fmax-errors=3')
 PREFERRED_GCC = (13, 12, 11, 14)
 CPU_LAUNCHER = (
     'import os, signal, sys; '
@@ -85,7 +84,7 @@ BINARY_CACHE = Path(tempfile.gettempdir()) / 'harness-binaries'
 
 def _binary_key(source, tag):
     import hashlib
-    return hashlib.sha256(tag.encode() + b'\0' + '|'.join(CXX_STANDARDS).encode() + b'\0' + source).hexdigest()
+    return hashlib.sha256(tag.encode() + b'\0' + '|'.join(CXX_FLAGS).encode() + b'\0' + source).hexdigest()
 
 
 def cached_binary(source, tag, target):
@@ -127,24 +126,23 @@ class LinuxSandbox:
 
     def prepare(self, directory, source, language, memory_mib):
         path = Path(directory)
-        (path / f'main.{language}').write_bytes(source)
+        (path / f'solution.{language}').write_bytes(source)
         if language == 'py':
-            command = [str(self.python), '-I', '-B', '/work/main.py']
+            command = ['/usr/bin/python3', '-B', 'solution.py']
         else:
             if not Path('/usr/bin/g++').is_file():
                 raise Unavailable('Для C++ требуется /usr/bin/g++')
             tag = 'linux-g++'
-            compiled = cached_binary(source, tag, path / 'main')
-            for standard in ([] if compiled else CXX_STANDARDS):
-                compiled = self._run(directory, ['/usr/bin/g++', f'-std={standard}', '-O2', '-pipe',
-                                                  '/work/main.cpp', '-o', '/work/main'],
+            compiled = cached_binary(source, tag, path / 'program')
+            if compiled is None:
+                compiled = self._run(directory, ['/usr/bin/g++', *CXX_FLAGS,
+                                                  'solution.cpp', '-o', 'program'],
                                      b'', 20, 1024, compile_source=True)
                 if compiled.status == 'ok':
-                    store_binary(source, tag, path / 'main')
-                    break
+                    store_binary(source, tag, path / 'program')
             if compiled.status != 'ok':
                 return Run('compile_error', compiled.elapsed_ms, compiled.stdout, compiled.stderr)
-            command = ['/work/main']
+            command = ['./program']
         return command
 
     def run(self, source, language, data, cpu_seconds, memory_mib, *, output_limit=OUTPUT_LIMIT):
@@ -173,7 +171,8 @@ class LinuxSandbox:
         args = [self.bwrap, '--unshare-user', '--unshare-pid', '--unshare-ipc',
                 '--unshare-uts', '--new-session', '--die-with-parent',
                 '--cap-drop', 'ALL', '--clearenv', '--setenv', 'PATH', '/usr/bin:/bin',
-                '--setenv', 'HOME', '/nonexistent', '--setenv', 'LC_ALL', 'C.UTF-8',
+                '--setenv', 'HOME', '/nonexistent', '--setenv', 'LANG', 'C.UTF-8',
+                '--setenv', 'PYTHONINTMAXSTRDIGITS', '0',
                 '--dev', '/dev', '--dir', '/tmp', '--chdir', '/work']
         for system_path in ('/usr', '/bin', '/lib', '/lib64'):
             if Path(system_path).exists():
@@ -307,25 +306,24 @@ class MacSandbox:
 
     def prepare(self, directory, source, language, memory_mib):
         path = Path(directory).resolve()
-        (path / f'main.{language}').write_bytes(source)
+        (path / f'solution.{language}').write_bytes(source)
         if language == 'py':
-            command = [str(self.python), '-I', '-B', str(path / 'main.py')]
+            command = [str(self.python), '-B', 'solution.py']
         else:
             compiler, family = self.compiler()
             extra = ['-isystem', str(self.compat), '-Wno-everything'] if family == 'clang' else []
             tag = f'mac-{compiler}-{self.version}'
-            compiled = cached_binary(source, tag, path / 'main')
-            for standard in ([] if compiled else CXX_STANDARDS):
-                compiled = self._run(str(path), [str(compiler), f'-std={standard}', '-O2', '-pipe',
-                                                 *extra, str(path / 'main.cpp'), '-o', str(path / 'main')],
+            compiled = cached_binary(source, tag, path / 'program')
+            if compiled is None:
+                compiled = self._run(str(path), [str(compiler), *CXX_FLAGS,
+                                                 *extra, 'solution.cpp', '-o', 'program'],
                                      b'', 20, 1024, compile_source=True)
                 if compiled.status == 'ok':
-                    store_binary(source, tag, path / 'main')
-                    break
+                    store_binary(source, tag, path / 'program')
             if compiled.status != 'ok':
                 return Run('compile_error', compiled.elapsed_ms, compiled.stdout, compiled.stderr)
-            command = [str(path / 'main')]
-            if macho_static_size(path / 'main') > memory_mib * 1024**2:
+            command = ['./program']
+            if macho_static_size(path / 'program') > memory_mib * 1024**2:
                 return Run('memory_limit', compiled.elapsed_ms, b'',
                            f'[harness] статические данные больше {memory_mib} МиБ'.encode())
         return command
@@ -373,7 +371,7 @@ class MacSandbox:
             resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
-        environment = {'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent', 'LC_ALL': 'C.UTF-8'}
+        environment = {'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent', 'LANG': 'C.UTF-8', 'PYTHONINTMAXSTRDIGITS': '0'}
         if compile_source:
             (work / '.tmp').mkdir(exist_ok=True)
             environment['TMPDIR'] = str(work / '.tmp')
@@ -442,8 +440,8 @@ def mac_version():
     except Unavailable:
         family = 'nocxx'
     if family == 'clang':
-        return 'macos-seatbelt-2+clang-compat2'
-    return f'macos-seatbelt-2+{family}'
+        return 'macos-seatbelt-3+clang-compat2'
+    return f'macos-seatbelt-3+{family}'
 
 
 def Sandbox():

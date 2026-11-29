@@ -1,8 +1,8 @@
-# Linux runtime for the harness: bubblewrap + seccomp + GNU g++ and system Python 3.11 under /usr,
-# the configuration the original sandbox (harness/runner.py, LinuxSandbox) expects.
-FROM debian:bookworm-slim
+# Среда жюри: системный Python 3.12.3 и GNU g++.
+FROM ubuntu:24.04
 RUN apt-get update \
  && apt-get install -y --no-install-recommends python3 bubblewrap libseccomp2 g++ ca-certificates \
+ && /usr/bin/python3 -c 'import sys; assert sys.version_info[:3] == (3, 12, 3), sys.version' \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /repo
 ENV PYTHONDONTWRITEBYTECODE=1

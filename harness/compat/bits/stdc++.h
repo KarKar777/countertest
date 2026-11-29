@@ -50,3 +50,18 @@
 #include <valarray>
 #include <variant>
 #include <vector>
+
+// libstdc++ extension used by contest sources, including in C++17 mode.
+namespace std {
+template<class T, enable_if_t<is_integral_v<T> && !is_same_v<T, bool>, int> = 0>
+constexpr T __bit_width(T value) noexcept {
+    using U = make_unsigned_t<T>;
+    U bits = static_cast<U>(value);
+    T width = 0;
+    while (bits != 0) {
+        ++width;
+        bits >>= 1;
+    }
+    return width;
+}
+}

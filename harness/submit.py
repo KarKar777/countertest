@@ -82,7 +82,7 @@ class Submitter:
             status = result.get('solution', {}).get('status')
             if (decision is None and result.get('input_status') == 'validated'
                     and result.get('reference', {}).get('status') == 'ok'
-                    and status in ('runtime_error', 'cpu_timeout')):
+                    and status in ('runtime_error', 'cpu_timeout', 'memory_limit')):
                 return auto_review.Review(True, f'Эталон завершился, решение получило {status}.',
                                           'Вход прошёл валидатор условия.')
             return decision

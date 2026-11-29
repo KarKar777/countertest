@@ -42,10 +42,11 @@ class HuntTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_hunt(self, *extra, generate=None, ask=None):
+    def run_hunt(self, *extra, generate=None, ask=None, review=False):
         args = hunt.parser().parse_args(['--archive', str(self.archive), '--state', str(self.root / 'campaign'),
                                          '--workers', '3', '--attempts', '4', '--seed', '1', '--no-review',
                                          *extra])
+        args.no_review = not review
         args.archive, args.state = Path(args.archive), Path(args.state)
         args.state.mkdir(parents=True, exist_ok=True)
         out = io.StringIO()
@@ -60,6 +61,30 @@ class HuntTest(unittest.TestCase):
         if response_format == 'generator':
             return b'print(3)', 'генератор печатает 3'
         return b'5\n', 'n=5: ответ 10, решение даст 6'
+
+    def test_first_finding_then_match_feedback_and_coverage(self):
+        calls = []
+        def generate(pair, mock, timeout, max_tokens, hint, response_format, **options):
+            calls.append(hint)
+            return self.fake_generate(pair, mock, timeout, max_tokens, hint, response_format)
+        findings = [{'line': 1, 'explanation': 'check equality', 'fix': 'compare'}]
+        with patch.object(provider, 'review', return_value=findings):
+            code, _ = self.run_hunt('2-1', '--workers', '1', generate=generate, review=True)
+        self.assertEqual(code, 0)
+        self.assertIn('check equality', calls[0])
+        self.assertIn('Фактические ответы:', calls[1])
+        rows = (self.root / 'campaign/hunt/attempts.jsonl').read_text().splitlines()
+        self.assertEqual({json.loads(row)['kind'] for row in rows}, {'WA', 'TL', 'RE', 'ML'})
+
+    def test_compile_error_skips_model(self):
+        with ZipFile(self.archive, 'a') as archive:
+            archive.writestr('3/statement.md', 'Print n.')
+            archive.writestr('3/3-correct.py', 'print(input())')
+            archive.writestr('3/3-1.cpp', 'synthetic syntax error')
+        with patch.object(provider, 'review') as reviewer:
+            _, output = self.run_hunt('3-1', review=True, generate=lambda *a, **k: self.fail('unexpected generation'))
+        reviewer.assert_not_called()
+        self.assertIn('compile_error', output)
 
     def test_finds_confirms_and_reports(self):
         code, text = self.run_hunt()
@@ -152,7 +177,7 @@ class StrategyTest(unittest.TestCase):
             pair = Archive(archive).pair('1-1')
         rng = random.Random(0)
         kinds = {strategies.choose(pair, rng).kind for _ in range(300)}
-        self.assertEqual(kinds, {'WA', 'TL', 'RE'})
+        self.assertEqual(kinds, {'WA', 'TL', 'RE', 'ML'})
         focused = [strategies.choose(pair, rng, focus='TL').kind for _ in range(300)]
         self.assertGreater(focused.count('TL') / len(focused), 0.6)
         recent = ['diff', 'trace', 'min']

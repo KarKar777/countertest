@@ -21,7 +21,7 @@ class Strategy:
 
     @property
     def focus(self):
-        return 'answer' if self.kind == 'WA' else 'resources'
+        return 'answer' if self.kind in ('WA', 'ML') else 'resources'
 
     @property
     def label(self):
@@ -79,19 +79,23 @@ POOL = (
              '(цепочка, вырожденное дерево): у Python предел около 1000 вызовов, у C++ ограничен стек.' + LARGE, 'generator', 1.5),
     Strategy('empty', 'RE', 'пустые данные', 'Проверь пустые или минимальные части входа, если условие их допускает: n=0, пустая строка, '
              'один элемент; решение может обратиться к пустому контейнеру или делить на ноль.' + SMALL, 'input'),
+    Strategy('memory-profile', 'ML', 'профиль памяти',
+             'Построй репрезентативный допустимый набор для проверки пространственной сложности. '
+             'Сохрани воспроизводимость и ограничения условия, оцени ожидаемый правильный ответ.',
+             'generator'),
 )
 
 REVIEW = Strategy('review', 'WA', 'находка ревьюера',
                   'Ревьюер отметил подозрительное место в solution_source (см. ниже). Построй допустимый вход, '
                   'который проходит через это место и даёт ответ, отличный от эталона.' + SMALL, weight=3.0)
 
-KINDS = ('WA', 'TL', 'RE')
+KINDS = ('WA', 'TL', 'RE', 'ML')
 
 
 def weights_for(pair, findings, focus=None):
     """Kind weights: base split, nudged by the solution language and by --focus."""
     # Tuned on the first 56 live attempts: small WA inputs rarely broke anything, TL/RE did.
-    kind = {'WA': 0.8, 'TL': 0.65, 'RE': 0.55}
+    kind = {'WA': 0.8, 'TL': 0.65, 'RE': 0.55, 'ML': 0.4}
     if pair.language == 'py':
         kind['TL'] += 0.15          # Python solutions often lose on time first
     if re.search(rb'\b[0-9]{4,}\b', pair.candidate) and not re.search(rb'\b[0-9]{4,}\b', pair.reference):
@@ -110,6 +114,11 @@ def choose(pair, rng, findings=(), recent=(), focus=None):
     options = list(POOL) + ([REVIEW] if findings else [])
     blocked = set(recent[-3:])
     pool = [s for s in options if s.key not in blocked] or options
+    if not focus:
+        tried = {s.kind for s in (*POOL, REVIEW) if s.key in recent}
+        unexplored = [s for s in pool if s.kind not in tried]
+        if unexplored:
+            pool = unexplored
     totals = [kinds[s.kind] * s.weight for s in pool]
     return rng.choices(pool, weights=totals, k=1)[0]
 

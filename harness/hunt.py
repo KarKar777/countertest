@@ -25,6 +25,9 @@ import math
 import os
 import subprocess
 import sys
+import shutil
+import tempfile
+from pathlib import Path
 import threading
 import time
 import fcntl
@@ -47,6 +50,40 @@ class Fatal(RuntimeError):
     pass
 
 
+class PreparedPair:
+    """Private, read-only-at-runtime build directories for this search process."""
+    def __init__(self, pair, root):
+        self.backend = runner.Sandbox()
+        self.programs = {}
+        for role, source, language in [('reference', pair.reference, pair.reference_language),
+                                       ('solution', pair.candidate, pair.language)]:
+            directory = root / pair.id / role
+            directory.mkdir(parents=True)
+            command = self.backend.prepare(str(directory), source, language, pair.memory_mib)
+            if language == 'py':
+                syntax = self.backend._run(str(directory), [*command[:-1], '-c',
+                    'import sys; compile(open(sys.argv[1],"rb").read(), "main.py", "exec")', command[-1]],
+                    b'', 5, pair.memory_mib)
+                if syntax.status != 'ok':
+                    raise ValueError(f'{role}: {syntax.stderr.decode(errors="replace")[:800]}')
+            if isinstance(command, runner.Run) and command.status == 'compile_error':
+                reason = command.stderr.decode(errors='replace')[:800]
+                raise ValueError(f'{role}: {command.status}: {reason}')
+            self.programs[source, language] = (directory, command)
+
+    def run(self, source, language, data, cpu_seconds, memory_mib):
+        directory, command = self.programs[source, language]
+        if isinstance(command, runner.Run):
+            return command
+        # Isolate writes and concurrent runs, including on macOS.
+        filename = 'main.py' if language == 'py' else 'main'
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work).resolve() / filename
+            shutil.copy2(directory / filename, path)
+            executable = str(path) if isinstance(self.backend, runner.MacSandbox) else '/work/' + filename
+            return self.backend._run(work, [*command[:-1], executable], data, cpu_seconds, memory_mib)
+
+
 @dataclass
 class PairState:
     pair: object
@@ -58,6 +95,9 @@ class PairState:
     findings: list = None          # None until the reviewer ran
     reviewing: bool = False
     custom: list = field(default_factory=list)
+    prepared: object = None
+    preparing: bool = False
+    review_hints: list = field(default_factory=list)
     candidates: int = 0
     note: str = ''
 
@@ -154,7 +194,7 @@ class Gate:
 def review_agent(pair, args):
     try:
         findings = provider.review(pair, False, min(args.timeout, 120), 2048,
-                                   'Найди места, где решение может дать неверный ответ, упасть или работать слишком долго '
+                                   'Найди различия в математических ответах двух нормально завершающихся программ '
                                    'на допустимых данных. Не больше трёх самых вероятных находок; explanation и fix — '
                                    'по одному короткому предложению. Без рассуждений вне JSON.')
     except provider.ProviderError as error:
@@ -192,7 +232,7 @@ def confirm(pair, data, result, generator_source, args):
         return ('confirmed' if decision.confirmed else 'rejected'), decision.reason, 'auto_review'
     solution = result.get('solution', {}).get('status')
     if result.get('input_status') == 'validated':
-        if solution in ('runtime_error', 'cpu_timeout'):
+        if solution in ('runtime_error', 'cpu_timeout', 'memory_limit'):
             return 'confirmed', f'Вход прошёл валидатор, решение получило {solution}', 'validator'
         return 'confirmed', 'Вход прошёл валидатор, вывод решения отклонён чекером', 'validator'
     known = sha256(pair.statement.encode()).hexdigest() in checker.VALIDATORS
@@ -214,18 +254,14 @@ def build_hint(state, strategy, custom):
     tried = list(dict.fromkeys(e['input'] for e in state.log if e.get('input')))[-8:]
     if tried:
         parts.append('Эти входы уже проверены и не ломают решение, не повторяй их: ' + json.dumps(tried, ensure_ascii=False))
-    if strategy.key == 'review' and state.findings:
-        finding = state.findings[(state.attempts) % len(state.findings)]
-        lines = state.pair.candidate.decode('utf-8', errors='replace').splitlines()
-        number = finding.get('line', 0)
-        code = lines[number - 1].strip() if 0 < number <= len(lines) else ''
-        parts.append(f'Находка ревьюера: строка {number} `{code[:160]}` — {finding.get("explanation", "")[:400]}')
     if state.log:
         digest = []
         for entry in state.log[-4:]:
-            item = f'[{entry["label"]}] → {entry["verdict"]}: {entry["hypothesis"][:160]}'
+            item = f'[{entry["label"]}] → {entry["verdict"]}: {entry["hypothesis"][:550]}'
             if entry.get('input'):
                 item += f' Вход: {entry["input"]!r}'
+            if entry.get('observed'):
+                item += ' Фактические ответы: ' + entry['observed']
             digest.append(item)
         parts.append('Предыдущие попытки по этой паре не нашли расхождения, предложи другое свойство входа: '
                      + ' | '.join(digest))
@@ -235,9 +271,6 @@ def build_hint(state, strategy, custom):
 def shown_hint(state, strategy, custom):
     """The hint as printed: strategy text, reviewer finding, note about the attempt digest."""
     text = custom or strategy.prompt
-    if strategy.key == 'review' and state.findings:
-        finding = state.findings[state.attempts % len(state.findings)]
-        text += f' | находка ревьюера: строка {finding.get("line")}: {finding.get("explanation", "")[:200]}'
     if state.log:
         text += f' | + сводка {min(len(state.log), 4)} прошлых попыток'
     return text
@@ -247,7 +280,7 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
     pair = state.pair
     hint = build_hint(state, strategy, custom)
     event = {'pair': pair.id, 'mock': False, 'hint': custom or strategy.prompt, 'strategy': strategy.key,
-             'kind': strategy.kind, 'response_format': strategy.response_format}
+             'kind': strategy.kind, 'response_format': 'plain' if strategy.response_format == 'input' else strategy.response_format}
     started = time.monotonic()
     generator_source = ''
     try:
@@ -255,14 +288,14 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
         with gate:
             started = time.monotonic()
             data, hypothesis = provider.generate(pair, False, args.timeout, max_tokens, hint,
-                                                 strategy.response_format, focus=strategy.focus,
+                                                 ('plain' if strategy.response_format == 'input' else strategy.response_format), focus=strategy.focus,
                                                  temperature=args.temperature)
         gate.ok()
         if strategy.response_format == 'generator':
             generator_source = data.decode('utf-8', errors='replace')
             event['generator'] = generator_source
             data = run_generator(data)
-        result = check(pair, data, campaign, True, hypothesis)
+        result = check(pair, data, campaign, True, hypothesis, sandbox=state.prepared)
     except provider.ProviderError as error:
         text = str(error)
         history.provider_event(campaign, {**event, 'verdict': 'provider_error', 'reason': text})
@@ -378,19 +411,34 @@ class Hunt:
         cap = max(1, math.ceil(self.args.workers / len(active)))
         # Fewest attempts first keeps the search breadth-first across pairs.
         for state in sorted(active, key=lambda s: (s.attempts + s.in_flight, int(s.pair.id.split('-')[1]), int(s.pair.id.split('-')[0]))):
+            if state.prepared is None:
+                if state.preparing:
+                    continue
+                state.preparing = True
+                return ('prepare', state)
             # The review runs alongside the first attempts instead of blocking the pair.
             if not self.args.no_review and state.findings is None and not state.reviewing:
                 state.reviewing = True
                 return ('review', state)
+            if state.reviewing:
+                continue
             if state.in_flight >= cap or (self.args.attempts and state.attempts + state.in_flight >= self.args.attempts):
                 continue
-            custom = state.custom.pop(0) if state.custom else None
-            strategy = strategies.choose(state.pair, self.rng, state.findings or (), state.recent, self.args.focus)
+            if state.review_hints:
+                strategy = strategies.REVIEW
+                custom = state.review_hints.pop(0)
+            else:
+                custom = state.custom.pop(0) if state.custom else None
+                strategy = strategies.choose(state.pair, self.rng, (), state.recent, self.args.focus)
             state.recent.append(strategy.key)
             return ('attempt', state, strategy, custom)
         return None
 
     def run(self):
+        with tempfile.TemporaryDirectory() as build_dir:
+            return self.search(Path(build_dir))
+
+    def search(self, build_dir):
         states = self.select_pairs()
         self.print_plan(states)
         if self.args.submit:
@@ -407,7 +455,9 @@ class Hunt:
                         job = self.next_job(states, futures)
                         if job is None:
                             break
-                        if job[0] == 'review':
+                        if job[0] == 'prepare':
+                            future = pool.submit(PreparedPair, job[1].pair, build_dir)
+                        elif job[0] == 'review':
                             future = pool.submit(self.review_job, job[1])
                         else:
                             _, state, strategy, custom = job
@@ -422,6 +472,14 @@ class Hunt:
                     finished, _ = wait(futures, timeout=5, return_when=FIRST_COMPLETED)
                     for future in finished:
                         job = futures.pop(future)
+                        if job[0] == 'prepare':
+                            state = job[1]
+                            try:
+                                state.prepared = future.result()
+                            except (OSError, ValueError, runner.Unavailable) as error:
+                                state.done, state.note = 'unavailable', str(error)
+                                self.console.line(f'{state.pair.id}: подготовка не удалась: {error}')
+                            continue
                         self.handle(states, job, future.result())
                     self.flush_submission()
                     self.poll_verdicts(states)
@@ -468,6 +526,10 @@ class Hunt:
             if outcome.findings is None:
                 return                                    # rate limited: review again later
             state.findings = outcome.findings
+            for finding in outcome.findings:
+                state.review_hints.append(
+                    f'{strategies.REVIEW.prompt} Строка {finding["line"]}: {finding["explanation"]}. '
+                    'Сравни выводы двух нормально завершающихся программ на маленьком допустимом входе.')
             what = f'{len(outcome.findings)} подозрительных мест' if outcome.findings else 'замечаний нет'
             extra = f' ({outcome.reason})' if outcome.reason else ''
             self.console.line(f'{state.pair.id:<5} ревью: {what}{extra}')
@@ -477,6 +539,8 @@ class Hunt:
         state.in_flight -= 1
         if outcome.kind == 'rate_limited':
             state.recent.pop() if state.recent else None
+            if job[2] == strategies.REVIEW:
+                state.review_hints.insert(0, job[3])
             self.stats['rate_limited'] += 1
             self.console.line(f'{state.pair.id:<5} лимит запросов Qwen (429), {outcome.reason}; попытка повторится')
             return
@@ -486,7 +550,11 @@ class Hunt:
         strategy = outcome.strategy
         self.by_strategy[strategy.label] += 1
         small = outcome.data if 0 < len(outcome.data) <= SMALL_INPUT else b''
-        state.log.append({'label': strategy.label, 'verdict': outcome.verdict,
+        observed = ''
+        if outcome.verdict == 'match':
+            observed = ', '.join(f'{role}={outcome.result[role]["stdout"][:160]!r}'
+                                 for role in ('reference', 'solution'))
+        state.log.append({'observed': observed, 'label': strategy.label, 'verdict': outcome.verdict,
                           'hypothesis': outcome.hypothesis or outcome.reason,
                           'input': small.decode('utf-8', errors='replace') if small else ''})
         self.write_log(state, outcome)
@@ -646,7 +714,7 @@ class Hunt:
                           f'расхождений {self.stats["candidate"]}, совпадений {self.stats["match"]}, '
                           f'ошибок Qwen {self.stats["format_error"] + self.stats["provider_error"]}, '
                           f'429: {self.stats["rate_limited"]}, отправок {self.submissions}')
-        names = {'found': 'НАЙДЕН', 'hacked': 'взломан ранее', 'exhausted': 'не найден', '': 'не завершён'}
+        names = {'unavailable': 'ошибка подготовки', 'found': 'НАЙДЕН', 'hacked': 'взломан ранее', 'exhausted': 'не найден', '': 'не завершён'}
         for key in sorted(states, key=lambda k: tuple(map(int, k.split('-')))):
             state = states[key]
             self.console.line(f'  {key:<5} {names[state.done]:<14} попыток {state.attempts:<3} {state.note[:120]}')

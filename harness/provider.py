@@ -1,0 +1,241 @@
+"""Use the organizers' OpenAI-compatible API for generation and code review."""
+import ipaddress
+import json
+import os
+import re
+from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+
+MODEL = 'Qwen/Qwen3-Coder-Next'
+OFFICIAL_HOST = 'hack-contest.hse-hack-club.ru'
+RESPONSE_FORMATS = ('input', 'generator')
+BODY_LIMIT = 2 * 1024**2
+FINISH_REASONS = ('stop', 'length', 'content_filter', 'tool_calls', 'function_call')
+FENCE_OPEN = re.compile(r'```(?:json)?[ 	]*', re.IGNORECASE)
+
+
+class ProviderError(ValueError):
+    pass
+
+
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def validate_endpoint(mock):
+    default = '' if mock else f'https://{OFFICIAL_HOST}'
+    base = urlsplit(os.environ.get('QWEN_BASE_URL') or default)
+    if not base.netloc or base.username is not None or base.password is not None or base.query or base.fragment:
+        raise ProviderError('Укажите адрес API в QWEN_BASE_URL')
+    if mock:
+        try:
+            loopback = ipaddress.ip_address(base.hostname).is_loopback
+        except ValueError:
+            loopback = base.hostname == 'localhost'
+        if not loopback or base.scheme not in ('http', 'https'):
+            raise ProviderError('Подставной API допускает только loopback')
+    elif base.scheme != 'https' or base.hostname != OFFICIAL_HOST or base.port not in (None, 443):
+        raise ProviderError(f'Для ключа команды нужен официальный HTTPS origin {OFFICIAL_HOST}')
+    path = base.path.rstrip('/')
+    if not path.endswith('/v1'):
+        path += '/v1'
+    return urlunsplit((base.scheme, base.netloc, path + '/chat/completions', '', ''))
+
+
+class DuplicateKey(ValueError):
+    pass
+
+
+def unique_object(fields):
+    parsed = {}
+    for key, value in fields:
+        if key in parsed:
+            raise DuplicateKey
+        parsed[key] = value
+    return parsed
+
+
+def reject_constant(_literal):
+    raise ValueError
+
+
+def parse_completion(raw, response_format='input'):
+    # Diagnostics use shape and offsets only. The response can mirror request data.
+    details = [f'байт={len(raw)}']
+
+    def error(stage, cause):
+        return ProviderError(f"Ответ Qwen не разобран на этапе «{stage}» ({', '.join(details)}). Причина — {cause}.")
+
+    def read_json(value, stage):
+        try:
+            return json.loads(value, object_pairs_hook=unique_object, parse_constant=reject_constant)
+        except DuplicateKey:
+            raise error(stage, 'повторяющийся ключ JSON') from None
+        except json.JSONDecodeError as failure:
+            raise error(stage, f'ошибка JSON в строке {failure.lineno}, столбец {failure.colno}') from None
+        except (ValueError, RecursionError):
+            raise error(stage, 'некорректный JSON') from None
+
+    envelope = read_json(raw, 'ответ API')
+    choices = envelope.get('choices') if isinstance(envelope, dict) else None
+    if not isinstance(choices, list):
+        raise error('ответ API', 'отсутствует список choices')
+    details.append(f'choices={len(choices)}')
+    if len(choices) != 1 or not isinstance(choices[0], dict):
+        raise error('ответ API', 'ожидался один вариант ответа')
+    choice = choices[0]
+    finish = choice.get('finish_reason')
+    if finish in FINISH_REASONS:
+        details.append(f'finish_reason={finish}')
+    message = choice.get('message')
+    if not isinstance(message, dict):
+        raise error('сообщение', 'отсутствует объект message')
+    content = message.get('content')
+    if not isinstance(content, str):
+        kind = type(content).__name__ if 'content' in message else 'отсутствует'
+        raise error('сообщение', f'ожидался текст в content, тип={kind}')
+    details.append(f'символов content={len(content)}')
+    if message.get('reasoning_content'):
+        details.append('отдельное поле reasoning')
+    body = content.strip()
+    if body.startswith('<think>'):
+        details.append('обёртка think')
+        reasoning, close, body = body[len('<think>'):].partition('</think>')
+        if not close or '<think>' in reasoning:
+            raise error('сообщение', 'незавершённая или вложенная обёртка think')
+        body = body.strip()
+    if body.startswith('```'):
+        details.append('обёртка Markdown')
+        opening, _, remainder = body.partition('\n')
+        payload, separator, closing = remainder.rpartition('\n')
+        if not FENCE_OPEN.fullmatch(opening.rstrip('\r')) or not separator or closing.strip() != '```':
+            raise error('сообщение', 'ожидался один завершённый блок JSON')
+        body = payload
+
+    if response_format == 'review':
+        review = read_json(body, 'ревью')
+        if not isinstance(review, dict) or review.keys() != {'findings'}:
+            raise error('ревью', 'ожидался объект с полем findings')
+        findings = review['findings']
+        if not isinstance(findings, list):
+            raise error('ревью', 'ожидался список findings')
+        for finding in findings:
+            if not isinstance(finding, dict) or finding.keys() != {'line', 'explanation', 'fix'}:
+                raise error('ревью', 'ожидались поля line, explanation и fix')
+            if type(finding['line']) is not int or finding['line'] < 1:
+                raise error('ревью', 'номер строки должен быть положительным целым числом')
+            for field in ('explanation', 'fix'):
+                value = finding[field]
+                if not isinstance(value, str) or not value.strip():
+                    raise error('ревью', f'поле {field} должно содержать непустой текст')
+                try:
+                    value.encode('utf-8')
+                except UnicodeError:
+                    raise error('ревью', f'поле {field} не кодируется в UTF-8') from None
+        return findings
+
+    candidate = read_json(body, 'кандидат')
+    if not isinstance(candidate, dict):
+        raise error('кандидат', 'ожидался объект JSON')
+    other_format = 'generator' if response_format == 'input' else 'input'
+    if other_format in candidate:
+        raise error('кандидат', f'поле {other_format} не ожидается в режиме {response_format}')
+    data, hypothesis = candidate.get(response_format), candidate.get('hypothesis')
+    if not isinstance(data, str) or not isinstance(hypothesis, str) or not hypothesis.strip():
+        raise error('кандидат', f'ожидались строки {response_format} и hypothesis с непустой гипотезой')
+    if response_format == 'generator' and not data.strip():
+        raise error('кандидат', 'ожидался непустой генератор')
+    try:
+        hypothesis.encode('utf-8')
+        return data.encode('utf-8'), hypothesis.strip()
+    except UnicodeError:
+        raise error('кандидат', 'поле не кодируется в UTF-8') from None
+
+
+def generate(pair, mock, timeout, max_tokens, hint, response_format='input'):
+    return _complete(pair, mock, timeout, max_tokens, hint, response_format)
+
+
+def review(pair, mock, timeout, max_tokens, hint):
+    return _complete(pair, mock, timeout, max_tokens, hint, 'review')
+
+
+def _complete(pair, mock, timeout, max_tokens, hint, response_format):
+    url = validate_endpoint(mock)
+    key = 'mock' if mock else os.environ.get('QWEN_API_KEY') or os.environ.get('HACK_TOKEN')
+    if not key and os.environ.get('HACK_TOKEN_FILE'):
+        try:
+            key = Path(os.environ['HACK_TOKEN_FILE']).read_text(encoding='utf-8').strip()
+        except (OSError, UnicodeError):
+            raise ProviderError('Не удалось прочитать HACK_TOKEN_FILE') from None
+    if not key:
+        raise ProviderError('Не задан QWEN_API_KEY, HACK_TOKEN или HACK_TOKEN_FILE')
+    if any(not 33 <= ord(character) <= 126 for character in key):
+        raise ProviderError('Ключ команды содержит недопустимые символы')
+    prompt = json.dumps({
+        'pair': pair.id,
+        'statement': pair.statement,
+        'reference_source': pair.reference.decode('utf-8'),
+        'solution_source': pair.candidate.decode('utf-8'),
+        'hint': hint,
+        'response_format': response_format,
+    }, ensure_ascii=False)
+    if response_format == 'review':
+        instructions = (
+            'Проведи статическое ревью solution_source по условию задачи. '
+            'Сверь размеры массивов, выражения индексации и границы циклов '
+            'с допустимыми значениями из условия. Проверь также логику и типы данных. '
+            'Верни только JSON-объект со списком findings. Каждая находка содержит '
+            'line (номер строки solution_source начиная с 1), explanation (причина ошибки) '
+            'и fix (минимальная правка). Если ошибок не нашлось, верни пустой список. '
+            'Не генерируй входы, сценарии воспроизведения или исполняемый код.'
+        )
+    else:
+        instructions = (
+            'Сформируй один корректный вход по формату и ограничениям задачи. '
+            'Проверь математическую гипотезу о различии двух алгоритмов на этом входе. '
+        )
+    if response_format == 'generator':
+        instructions += (
+            'Верни только JSON-объект со строками generator и hypothesis. '
+            'В generator помести исполняемый исходник Python 3 без обёртки Markdown. '
+            'Используй только стандартную библиотеку. Скрипт должен без stdin, аргументов '
+            'и внешних файлов детерминированно напечатать в stdout ровно один полный вход. '
+            'При использовании random задай фиксированный seed. Размер входа до 15 МиБ. '
+            'В hypothesis объясни допустимость входа и ожидаемое различие алгоритмов.'
+        )
+    elif response_format == 'input':
+        instructions += (
+            'Верни только JSON-объект со строками input и hypothesis. '
+            'Поле input должно содержать точное содержимое входного файла.'
+        )
+    payload = {
+        'model': MODEL,
+        'messages': [
+            {'role': 'system', 'content': instructions},
+            {'role': 'user', 'content': prompt},
+        ],
+        'max_tokens': max_tokens,
+        'stream': False,
+    }
+    request = Request(url, data=json.dumps(payload, ensure_ascii=False).encode(), headers={
+        'Authorization': 'Bearer ' + key,
+        'Content-Type': 'application/json',
+    })
+    opener = build_opener(ProxyHandler({}), NoRedirects())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            raw = response.read(BODY_LIMIT + 1)
+        if len(raw) > BODY_LIMIT:
+            raise ProviderError('Ответ превышает лимит размера')
+    except HTTPError as error:
+        with error:
+            condition = {401: 'авторизация', 403: 'доступ', 429: 'квота/лимит запросов'}.get(error.code, 'ошибка API')
+        raise ProviderError(f'HTTP {error.code}: {condition}') from None
+    except (TimeoutError, OSError, URLError) as error:
+        raise ProviderError(f'Связь с API недоступна: {type(error).__name__}') from None
+    return parse_completion(raw, response_format)

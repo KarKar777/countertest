@@ -1,5 +1,5 @@
 import argparse
-import ast
+import re
 from dataclasses import asdict
 from hashlib import sha256
 import json
@@ -97,6 +97,9 @@ def check(pair, data, state, semantics, hypothesis):
 
 
 def run_generator(source):
+    # Qwen sometimes puts a complete one-integer input in the generator field.
+    if re.fullmatch(rb'[+-]?[0-9]+(?:\r?\n)?', source):
+        return source if source.endswith(b'\n') else source + b'\n'
     try:
         result = runner.Sandbox().run(source, 'py', b'', 5, 256, output_limit=INPUT_LIMIT + 1)
     except OSError:
@@ -104,9 +107,6 @@ def run_generator(source):
     if result.status != 'ok':
         raise provider.ProviderError(f'Генератор завершился со статусом {result.status}')
     if not result.stdout:
-        body = ast.parse(source).body
-        if len(body) == 1 and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
-            raise provider.ProviderError('Qwen вернул литерал вместо генератора: нужен вызов print или sys.stdout.write')
         raise provider.ProviderError('Генератор вернул пустой stdout')
     return result.stdout
 

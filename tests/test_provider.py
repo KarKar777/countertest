@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from harness.__main__ import main
+from harness.__main__ import main, run_generator
 from harness.history import events
 from harness.provider import ProviderError, parse_completion
 
@@ -75,6 +75,12 @@ class ProviderFormatTests(unittest.TestCase):
                         json.dumps({'generator': source, **answer})]:
             with self.subTest(content=content), self.assertRaises(ProviderError):
                 parse_completion(completion(content), 'generator')
+
+    def test_integer_input_in_generator_field(self):
+        for source, expected in [(b'0', b'0\n'), (b'0\n', b'0\n'), (b'-3\r\n', b'-3\r\n')]:
+            self.assertEqual(run_generator(source), expected)
+        with self.assertRaisesRegex(ProviderError, 'пустой stdout'):
+            run_generator(b'x = 0')
 
     def test_hypothesis_shapes_preserve_numbering(self):
         for options, selected, summary in [

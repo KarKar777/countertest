@@ -25,6 +25,13 @@ def make_archive(path):
 
 
 class SamplingDeadlineTest(unittest.TestCase):
+    def test_tl_focus_goes_directly_to_code_review(self):
+        args = hunt.parser().parse_args(['--focus', 'TL'])
+        with patch.object(hunt, 'run_initial_sampling') as sampling, patch.object(hunt, 'Hunt') as engine:
+            hunt.run_phases(args, ['--focus', 'TL'])
+        sampling.assert_not_called()
+        self.assertEqual(engine.call_args.args[0].stress_tests, 0)
+
     def test_slow_generator_is_stopped_and_search_resumes_once(self):
         args = hunt.parser().parse_args([])
         self.assertEqual(args.stress_tests, 40)
@@ -137,14 +144,32 @@ class HuntTest(unittest.TestCase):
         def generate(pair, mock, timeout, max_tokens, hint, response_format, **options):
             calls.append(hint)
             return self.fake_generate(pair, mock, timeout, max_tokens, hint, response_format)
-        findings = [{'line': 1, 'explanation': 'check equality', 'fix': 'compare'}]
+        findings = [{'line': 1, 'explanation': text, 'fix': 'compare', 'test_mode': mode}
+                    for text, mode in [('check equality', 'input'), ('check optimum', 'generator'),
+                                       ('costly operation', 'benchmark')]]
         with patch.object(provider, 'review', return_value=findings):
             code, _ = self.run_hunt('2-1', '--workers', '1', generate=generate, review=True)
         self.assertEqual(code, 0)
         self.assertIn('check equality', calls[0])
+        self.assertIn('costly operation', calls[1])
         self.assertIn('Фактические ответы:', calls[1])
         rows = (self.root / 'campaign/hunt/attempts.jsonl').read_text().splitlines()
-        self.assertEqual({json.loads(row)['kind'] for row in rows}, {'WA', 'TL', 'RE', 'ML'})
+        self.assertEqual([json.loads(row)['kind'] for row in rows], ['WA', 'TL', 'RE', 'ML'])
+
+    def test_tl_review_continues_after_matching_output(self):
+        calls = []
+
+        def generate(pair, mock, timeout, budget, hint, fmt, **options):
+            calls.append((fmt, options['focus'], hint))
+            return f'print({len(calls) + 2})'.encode(), 'synthetic workload'
+
+        findings = [{'line': i, 'explanation': f'нагрузка {i}', 'fix': 'измерить'} for i in (1, 2)]
+        with patch.object(provider, 'review', return_value=findings) as review:
+            self.run_hunt('2-1', '--focus', 'TL', '--attempts', '2', generate=generate, review=True)
+        self.assertIn('раннего выхода', review.call_args.args[-1])
+        self.assertEqual([(fmt, focus) for fmt, focus, _ in calls], [('generator', 'timing')] * 2)
+        self.assertIn('нагрузка 1', calls[0][2])
+        self.assertIn('нагрузка 2', calls[1][2])
 
     def test_wa_only_respects_explicit_generator(self):
         formats = []
@@ -158,6 +183,21 @@ class HuntTest(unittest.TestCase):
         self.run_hunt('2-1', '--wa-only', '--hint-mode', 'generator', '--hint', 'long input',
                       '--attempts', '1', generate=generate)
         self.assertEqual(formats, [('generator', 'specified_input')])
+
+    def test_resource_focus_for_custom_generator(self):
+        for kind, expected in [('TL', 'timing'), ('ML', 'memory'), ('RE', 'resources')]:
+            with self.subTest(kind=kind):
+                calls = []
+
+                def generate(pair, mock, budget, tokens, hint, fmt, **options):
+                    calls.append((fmt, options['focus']))
+                    self.assertIn('проверяемое свойство', hint)
+                    return b'print(3)', 'synthetic example'
+
+                self.run_hunt('2-1', '--state', str(self.root / kind), '--attempts', '1',
+                              '--focus', kind, '--hint-mode', 'generator', '--hint', 'проверяемое свойство',
+                              generate=generate)
+                self.assertEqual(calls, [('generator', expected)])
 
     def test_reviewer_can_request_a_generator_or_benchmark(self):
         for mode, focus in [('generator', 'answer'), ('benchmark', 'timing')]:

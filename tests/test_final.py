@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import time
@@ -21,6 +22,12 @@ class FinalTest(unittest.TestCase):
                 out.writestr(f'{task}/statement.md', 'Print n.')
                 for variant in ('correct', '1', '2'):
                     out.writestr(f'{task}/{task}-{variant}.py', 'print(int(input()))')
+
+    def test_run_script_routes_relative_archive_from_caller_directory(self):
+        script = Path(final.__file__).resolve().parents[1] / 'run.sh'
+        result = subprocess.run([script, self.archive.name, '99'], cwd=self.root, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('В архиве нет задач: 99', result.stderr)
 
     def test_directory_and_single_task(self):
         tasks = self.root / 'tasks'

@@ -35,11 +35,16 @@ class IsolationTest(unittest.TestCase):
                                   'cpp', b'', 1, 256)
         self.assertEqual(result.status, 'memory_limit')
 
-    def test_cpp_falls_back_to_cpp20(self):
+    def test_judge_python_environment(self):
+        result = self.run_py('import os, sys; print(os.getenv("LANG"), sys.dont_write_bytecode, '
+                             'sys.argv, len(str(int("9"*5000))))')
+        self.assertEqual((result.status, result.stdout), ('ok', b"C.UTF-8 True ['solution.py'] 5000\n"))
+
+    def test_cpp_requires_cpp17(self):
         source = (b'#include <cstdio>\nstruct P { int a; int b; };\n'
                   b'int main(){ P p(1, 2); std::printf("%d", p.a + p.b); }')
         result = self.sandbox.run(source, 'cpp', b'', 1, 256)
-        self.assertEqual((result.status, result.stdout), ('ok', b'3'))
+        self.assertEqual(result.status, 'compile_error')
 
 
 if __name__ == '__main__':

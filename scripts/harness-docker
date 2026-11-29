@@ -4,7 +4,7 @@
 #        HARNESS_MODULE=harness.batch scripts/harness-docker --archive ... --budget 10
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-IMAGE=${HARNESS_IMAGE:-countertest-harness}
+IMAGE=${HARNESS_IMAGE:-countertest-harness:judge-py3123}
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   docker build -q -t "$IMAGE" "$ROOT" >/dev/null
 fi

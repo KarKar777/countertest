@@ -63,7 +63,7 @@ class PreparedPair:
             command = self.backend.prepare(str(directory), source, language, pair.memory_mib)
             if language == 'py':
                 syntax = self.backend._run(str(directory), [*command[:-1], '-c',
-                    'import sys; compile(open(sys.argv[1],"rb").read(), "main.py", "exec")', command[-1]],
+                    'import sys; compile(open(sys.argv[1],"rb").read(), sys.argv[1], "exec")', command[-1]],
                     b'', 5, pair.memory_mib)
                 if syntax.status != 'ok':
                     raise ValueError(f'{role}: {syntax.stderr.decode(errors="replace")[:800]}')
@@ -77,12 +77,11 @@ class PreparedPair:
         if isinstance(command, runner.Run):
             return command
         # Isolate writes and concurrent runs, including on macOS.
-        filename = 'main.py' if language == 'py' else 'main'
+        filename = 'solution.py' if language == 'py' else 'program'
         with tempfile.TemporaryDirectory() as work:
             path = Path(work).resolve() / filename
             shutil.copy2(directory / filename, path)
-            executable = str(path) if isinstance(self.backend, runner.MacSandbox) else '/work/' + filename
-            return self.backend._run(work, [*command[:-1], executable], data, cpu_seconds, memory_mib)
+            return self.backend._run(work, command, data, cpu_seconds, memory_mib)
 
 
 @dataclass
@@ -196,7 +195,7 @@ def review_agent(pair, args):
     try:
         findings = provider.review(pair, False, min(args.timeout, 120), 2048,
                                    'Найди различия в математических ответах двух нормально завершающихся программ '
-                                   'на допустимых данных. Не больше трёх самых вероятных находок; explanation и fix — '
+                                   'на допустимых данных. В explanation укажи первое различие вычислений, условие его достижимости на малых данных и влияние на конечный ответ. До трёх находок; fix — '
                                    'по одному короткому предложению. Без рассуждений вне JSON.')
     except provider.ProviderError as error:
         return [], str(error)
@@ -264,18 +263,25 @@ def describe_input(data):
 
 
 def build_hint(state, strategy, custom):
-    """Compact prompt: strategy, one fixed rule line, at most 5 tried inputs and 3 past ideas."""
+    """Include up to eight tried inputs and feedback on the last three attempts."""
     parts = [custom or strategy.prompt, 'Не повторяй примеры условия. Пиши кратко.']
     tried = list(dict.fromkeys(e['input'] for e in state.log if e.get('input')))[-8:]
     if tried:
-        parts.append('Не ломают решение: ' + json.dumps(tried, ensure_ascii=False))
+        parts.append('Уже проверенные входы: ' + json.dumps(tried, ensure_ascii=False))
     ideas = []
     for entry in state.log[-3:]:
-        if entry.get('hypothesis'):
-            idea = f'{entry["label"]}: {entry["hypothesis"][:240]}'
-            if entry.get('observed'):
-                idea += f' Вход: {entry.get("input", "")!r}. Фактические ответы: {entry["observed"]}'
-            ideas.append(idea)
+        idea = f'{entry["verdict"]}: {entry.get("hypothesis", "")[:240]}'
+        if entry.get('reason'):
+            idea += ' Причина: ' + entry['reason'][-450:]
+        if entry.get('input'):
+            idea += f' Вход: {entry["input"]!r}.'
+        if entry.get('observed'):
+            idea += ' Фактические ответы: ' + entry['observed']
+        if entry['verdict'] == 'match':
+            idea += ' Проверь, выполнилось ли условие расхождения.'
+        elif entry['verdict'] == 'invalid_input':
+            idea += ' Исправь указанное нарушение формата или ограничений.'
+        ideas.append(idea)
     if ideas:
         parts.append('Не сработало: ' + ' | '.join(ideas))
     return ' '.join(parts)
@@ -310,8 +316,8 @@ def stress_run(pair, source, repeat, campaign, hypothesis, sandbox=None):
     data, result = last
     if result['verdict'] != 'candidate':
         # Report the run as a whole: N tests, how many were new, none broke the solution.
-        result = {**result, 'duplicate': fresh == 0, 'verdict': 'match' if fresh else result['verdict'],
-                  'reason': f'новых тестов {fresh} из {variants}'}
+        result = {**result, 'duplicate': fresh == 0,
+                  'reason': f'новых тестов {fresh} из {variants}. {result.get("reason", "")}'}
     return data, result, variants
 
 
@@ -323,12 +329,23 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
     started = time.monotonic()
     generator_source = ''
     try:
-        max_tokens = 3072 if strategy.response_format == 'generator' else 2048   # short answers finish fast
+        max_tokens = 3072 if strategy.response_format == 'generator' else 2048
         with gate:
             started = time.monotonic()
-            data, hypothesis = provider.generate(pair, False, args.timeout, max_tokens, hint,
-                                                 ('plain' if strategy.response_format == 'input' else strategy.response_format), focus=strategy.focus,
-                                                 temperature=args.temperature)
+
+            def generate(budget):
+                return provider.generate(pair, False, args.timeout, budget, hint, event['response_format'],
+                                         focus=strategy.focus, temperature=args.temperature)
+            try:
+                data, hypothesis = generate(max_tokens)
+            except provider.TruncatedCompletion as error:
+                deadline = min(getattr(args, 'generation_deadline', math.inf),
+                               float(os.environ.get('HARNESS_SEARCH_DEADLINE', 'inf')))
+                if deadline - time.monotonic() < args.timeout:
+                    raise
+                event['retry_reason'] = str(error)
+                event['retry_max_tokens'] = 2 * max_tokens
+                data, hypothesis = generate(2 * max_tokens)
         gate.ok()
         if strategy.response_format == 'generator':
             generator_source = data.decode('utf-8', errors='replace')
@@ -343,15 +360,15 @@ def attempt_job(state, strategy, custom, args, gate, campaign):
             result = check(pair, data, campaign, True, hypothesis, sandbox=state.prepared)
     except provider.ProviderError as error:
         text = str(error)
-        history.provider_event(campaign, {**event, 'verdict': 'provider_error', 'reason': text})
+        verdict = 'format_error' if isinstance(error, provider.CompletionFormatError) else 'provider_error'
+        if verdict == 'provider_error' and 'генератор' in text.lower():
+            verdict = 'generator_error'
+        history.provider_event(campaign, {**event, 'verdict': 'provider_error', 'attempt_verdict': verdict, 'reason': text})
         if text.startswith('HTTP 429'):
             pause, limit = gate.hit()
             return Outcome('rate_limited', pair.id, strategy,
                            reason=f'пауза {pause} с, одновременных запросов теперь {limit}')
-        verdict = 'format_error' if isinstance(error, provider.CompletionFormatError) else 'provider_error'
-        if verdict == 'provider_error' and 'генератор' in text.lower():
-            verdict = 'generator_error'
-        return Outcome('attempt', pair.id, strategy, verdict, text[:200], seconds=time.monotonic() - started,
+        return Outcome('attempt', pair.id, strategy, verdict, text[-450:], seconds=time.monotonic() - started,
                        fatal=text if text.startswith(FATAL_HTTP) else '', hint=shown_hint(state, strategy, custom))
     except runner.Unavailable as error:
         return Outcome('attempt', pair.id, strategy, 'infrastructure', str(error), fatal=str(error))
@@ -446,12 +463,26 @@ class Hunt:
             return
         with history.connect(self.campaign) as db:
             for key, state in states.items():
-                rows = db.execute('SELECT substr(input, 1, 400), length(input) FROM checks WHERE pair = ? '
-                                  'ORDER BY started DESC LIMIT 8', (key,)).fetchall()
-                for head, size in reversed(rows):
-                    text = describe_input(head) if size <= SMALL_INPUT else \
-                        f'{" ".join(head[:80].decode("utf-8", errors="replace").split())} … ({size // 1024} КБ)'
-                    state.log.append({'label': 'история', 'verdict': 'проверено', 'hypothesis': '', 'input': text})
+                rows = db.execute("""
+                    SELECT substr(c.input,1,400), length(c.input),
+                           coalesce(json_extract(e.result,'$.hypothesis'),json_extract(c.result,'$.hypothesis'),''),
+                           coalesce(json_extract(c.result,'$.verdict'),json_extract(e.result,'$.attempt_verdict'),
+                                    json_extract(e.result,'$.verdict')),
+                           coalesce(json_extract(c.result,'$.reason'),json_extract(e.result,'$.reason'),''),
+                           substr(json_extract(c.result,'$.reference.stdout'),1,160),
+                           substr(json_extract(c.result,'$.solution.stdout'),1,160)
+                    FROM provider_events e LEFT JOIN checks c
+                      ON c.id=json_extract(e.result,'$.id') AND c.pair=e.pair
+                    WHERE e.pair=? AND json_extract(e.result,'$.mock')=0
+                    ORDER BY e.event_id DESC LIMIT 8
+                """, (key,)).fetchall()
+                for head, size, hypothesis, verdict, reason, ref, sol in reversed(rows):
+                    preview = describe_input(head or b'')
+                    if size and size > SMALL_INPUT:
+                        preview = f'{" ".join(head[:80].decode(errors="replace").split())} … ({size} байт)'
+                    observed = f'reference={ref!r}, solution={sol!r}' if verdict == 'match' else ''
+                    state.log.append(dict(label='история', verdict=verdict, reason=reason,
+                                          hypothesis=hypothesis, input=preview, observed=observed))
 
     def recheck_pending(self, states):
         """Re-run unconfirmed live-Qwen candidates with today's validators and checkers."""
@@ -548,6 +579,7 @@ class Hunt:
             self.submitter = Submitter(self.args.archive, self.campaign, client=PROJECT / 'client.py',
                                        interval=self.args.submit_interval)
         deadline = time.monotonic() + self.args.minutes * 60 if self.args.minutes else math.inf
+        self.args.generation_deadline = deadline
         last_status = time.monotonic()
         futures = {}
         with ThreadPoolExecutor(self.args.workers) as pool:
@@ -605,7 +637,7 @@ class Hunt:
 
     def review_job(self, state):
         started = time.monotonic()
-        cache = self.campaign / 'hunt' / f'review-{state.pair.id}-{history.check_id(state.pair, b"", {})[:12]}.json'
+        cache = self.campaign / 'hunt' / f'review-v2-{state.pair.id}-{history.check_id(state.pair, b"", {})[:12]}.json'
         if cache.is_file():
             return Outcome('review', state.pair.id, findings=json.loads(cache.read_text(encoding='utf-8')),
                            reason='из кэша')
@@ -657,7 +689,7 @@ class Hunt:
             observed = ', '.join(f'{role}={outcome.result[role]["stdout"][:160]!r}'
                                  for role in ('reference', 'solution'))
         state.log.append({'observed': observed, 'label': strategy.label, 'verdict': outcome.verdict,
-                          'hypothesis': outcome.hypothesis or outcome.reason,
+                          'hypothesis': outcome.hypothesis, 'reason': outcome.reason,
                           'input': describe_input(outcome.data)})
         self.write_log(state, outcome)
         if outcome.fatal:

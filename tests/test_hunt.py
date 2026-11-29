@@ -149,6 +149,37 @@ class HuntTest(unittest.TestCase):
         # The failed attempt is described to Qwen in the next prompt.
         self.assertIn('Не сработало', calls[-1])
 
+    def test_retry_length_once_then_restore_match(self):
+        budgets = []
+        def generate(pair, mock, timeout, max_tokens, hint, response_format, **options):
+            budgets.append(max_tokens)
+            if len(budgets) == 1:
+                raise provider.TruncatedCompletion('finish_reason=length')
+            return self.fake_generate(pair, mock, timeout, max_tokens, hint, response_format)
+        self.run_hunt('2-1', '--attempts', '1', generate=generate)
+        self.assertEqual(budgets, [budgets[0], budgets[0] * 2])
+        hints = []
+        def capture(pair, mock, timeout, max_tokens, hint, response_format, **options):
+            hints.append(hint)
+            return self.fake_generate(pair, mock, timeout, max_tokens, hint, response_format)
+        self.run_hunt('2-1', '--attempts', '1', generate=capture)
+        self.assertIn('Фактические ответы:', hints[0])
+        self.assertIn('reference=', hints[0])
+
+    def test_restored_invalid_input_keeps_hypothesis_and_reason(self):
+        pair = Archive(self.archive).pair('2-1')
+        hints = []
+        def generate(pair, mock, timeout, max_tokens, hint, response_format, **options):
+            hints.append(hint)
+            data = b'print("bad")' if response_format == 'generator' else b'bad'
+            return data, 'synthetic hypothesis'
+        digest = hunt.sha256(pair.statement.encode()).hexdigest()
+        with patch.dict(hunt.checker.VALIDATORS, {digest: lambda data: 'expected integer'}):
+            for _ in range(2):
+                self.run_hunt('2-1', '--attempts', '1', generate=generate)
+        for fragment in ('invalid_input', 'bad', 'synthetic hypothesis', 'expected integer'):
+            self.assertIn(fragment, hints[1])
+
     def test_fatal_auth_error_stops(self):
         def denied(*a, **k):
             raise provider.ProviderError('HTTP 401: авторизация')

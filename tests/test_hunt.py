@@ -387,6 +387,29 @@ class HuntTest(unittest.TestCase):
 
 
 class GateTest(unittest.TestCase):
+    def test_short_retry_and_retry_after(self):
+        gate = hunt.Gate(2, fast_retry=True)
+        error = provider.ProviderError('HTTP 429')
+        with patch('harness.hunt.time.monotonic', return_value=100):
+            with self.assertRaises(provider.ProviderError), gate:
+                raise error
+            self.assertEqual((gate.until, gate.limit), (101, 1))
+        with patch('harness.hunt.time.monotonic', return_value=101):
+            with self.assertRaises(provider.ProviderError), gate:
+                raise error
+            self.assertEqual(gate.until, 103)
+        with patch('harness.hunt.time.monotonic', return_value=103):
+            error.retry_after = 17
+            with self.assertRaises(provider.ProviderError), gate:
+                raise error
+            self.assertEqual(gate.until, 120)
+
+    def test_retry_after_header(self):
+        with patch('harness.provider.time.time', return_value=0):
+            self.assertEqual(provider.retry_after_seconds('2'), 2)
+            self.assertEqual(provider.retry_after_seconds('Thu, 01 Jan 1970 00:00:09 GMT'), 9)
+            self.assertEqual(provider.retry_after_seconds('unknown'), 0)
+
     def test_burst_of_429_counts_once_and_limit_recovers(self):
         gate = hunt.Gate(6)
         with patch('harness.hunt.RATE_LIMIT_PAUSE', (0, 0)):

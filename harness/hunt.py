@@ -46,6 +46,7 @@ FATAL_HTTP = ('HTTP 401', 'HTTP 403')
 RETRY_HTTP = ('HTTP 429', 'HTTP 502', 'HTTP 503', 'HTTP 504')
 # The server limits concurrent generations per key: waiting a little is enough.
 RATE_LIMIT_PAUSE = (10, 15, 20, 30)
+BENCHMARK_RETRY_PAUSE = (1, 2, 4, 8, 15, 30)
 STATUS_EVERY = 60
 HACKED_REFRESH = 300
 SMALL_INPUT = 300
@@ -151,8 +152,10 @@ class Gate:
     """
     GROW_AFTER = 4
 
-    def __init__(self, maximum):
+    def __init__(self, maximum, fast_retry=False):
         self.maximum = maximum
+        self.fast_retry = fast_retry
+        self.request = threading.local()
         self.limit = maximum
         self.active = 0
         self.successes = 0
@@ -168,6 +171,7 @@ class Gate:
                     raise provider.ProviderError('Исчерпано время ожидания Qwen')
                 delay = self.until - time.monotonic()
                 if delay <= 0 and self.active < self.limit:
+                    self.request.started = time.monotonic()
                     self.active += 1
                     return self
                 self.condition.wait(timeout=max(0.05, min(delay, 1.0)) if delay > 0 else 1.0)
@@ -175,7 +179,7 @@ class Gate:
     def __exit__(self, exc_type, error, traceback):
         with self.condition:
             if isinstance(error, provider.ProviderError) and str(error).startswith(RETRY_HTTP):
-                self.hit()
+                self.hit(error.retry_after)
             self.active -= 1
             self.condition.notify_all()
         return False
@@ -189,17 +193,23 @@ class Gate:
                 self.successes = 0
             self.condition.notify_all()
 
-    def hit(self):
+    def hit(self, retry_after=0.0):
         """Register a 429; returns (pause seconds, new limit)."""
         with self.condition:
             now = time.monotonic()
             self.successes = 0
-            if now - self.last_hit > 5:          # a new burst, not a sibling of the last one
+            # A request admitted after the previous error is a new retry, even
+            # when our first backoff was just a second. Earlier siblings share it.
+            started = getattr(self.request, 'started', None)
+            new_burst = started > self.last_hit if started is not None else now - self.last_hit > 5
+            if new_burst:
                 self.streak += 1
                 self.limit = max(1, min(self.limit, self.active) - 1)
-                pause = RATE_LIMIT_PAUSE[min(self.streak - 1, len(RATE_LIMIT_PAUSE) - 1)]
+                pauses = BENCHMARK_RETRY_PAUSE if self.fast_retry else RATE_LIMIT_PAUSE
+                pause = pauses[min(self.streak - 1, len(pauses) - 1)]
                 self.until = max(self.until, now + pause)
                 self.last_hit = now
+            self.until = max(self.until, now + retry_after)
             return max(0, round(self.until - now)), self.limit
 
 
@@ -227,6 +237,8 @@ def review_agent(pair, args):
     try:
         findings = provider.review(pair, False, min(args.timeout, 120), 2048, hint)
     except provider.ProviderError as error:
+        if str(error).startswith(RETRY_HTTP):
+            raise
         return [], str(error)
     return [f for f in findings if isinstance(f, dict)][:6], ''
 
@@ -601,7 +613,7 @@ class Hunt:
         self.sampling_only = sampling_only
         self.args = args
         self.console = Console()
-        self.gate = Gate(args.workers)
+        self.gate = Gate(args.workers, fast_retry=args.wa_only or sampling_only)
         self.campaign = args.state
         self.archive = Archive(args.archive)
         self.rng = strategies.new_rng(args.seed)
@@ -903,8 +915,7 @@ class Hunt:
                 findings, error = review_agent(state.pair, self.args)
         except provider.ProviderError as failure:
             findings, error = [], str(failure)
-        if error.startswith(('HTTP 429', 'HTTP 502', 'HTTP 503', 'HTTP 504')):
-            self.gate.hit()
+        if error.startswith(RETRY_HTTP):
             return Outcome('review', state.pair.id, findings=None, reason=error)
         self.gate.ok()
         if not error:

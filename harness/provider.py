@@ -3,6 +3,8 @@ import ipaddress
 import json
 import os
 import re
+import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
@@ -19,7 +21,20 @@ FENCE_OPEN = re.compile(r'```(?:json)?[ 	]*', re.IGNORECASE)
 
 
 class ProviderError(ValueError):
-    pass
+    retry_after = 0.0
+
+
+def retry_after_seconds(header):
+    if not header:
+        return 0.0
+    value = header.strip()
+    try:
+        if value.isascii() and value.isdecimal():
+            return float(int(value))
+        date = parsedate_to_datetime(value)
+        return max(0.0, date.timestamp() - time.time()) if date.tzinfo else 0.0
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0.0
 
 
 class CompletionFormatError(ProviderError):
@@ -352,7 +367,9 @@ def _post(url, key, payload, timeout):
     except HTTPError as error:
         with error:
             condition = {401: 'авторизация', 403: 'доступ', 429: 'квота/лимит запросов'}.get(error.code, 'ошибка API')
-        raise ProviderError(f'HTTP {error.code}: {condition}') from None
+        failure = ProviderError(f'HTTP {error.code}: {condition}')
+        failure.retry_after = retry_after_seconds(error.headers.get('Retry-After') if error.headers else None)
+        raise failure from None
     except (TimeoutError, OSError, URLError) as error:
         raise ProviderError(f'Связь с API недоступна: {type(error).__name__}') from None
     return raw

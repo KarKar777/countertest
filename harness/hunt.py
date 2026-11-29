@@ -76,6 +76,7 @@ class Outcome:
     confirmation: tuple = None     # (status, reason, source): confirmed | rejected | unconfirmed
     findings: list = None
     fatal: str = ''
+    hint: str = ''                 # what was asked of Qwen (shown in the terminal)
 
 
 class Console:
@@ -91,32 +92,61 @@ class Console:
         return time.monotonic() - self.started
 
 
-class Cooldown:
-    """Shared pause after HTTP 429 so all workers back off together."""
+class Gate:
+    """Adaptive limit of concurrent Qwen requests (AIMD) plus a shared pause after HTTP 429.
 
-    def __init__(self):
-        self.lock = threading.Lock()
+    The server's concurrency limit is unknown: every 429 lowers the limit to what was running
+    minus one and pauses everyone; every few successes raise it by one up to --workers.
+    Simultaneous 429s from one burst count once, so the pause does not escalate needlessly.
+    """
+    GROW_AFTER = 4
+
+    def __init__(self, maximum):
+        self.maximum = maximum
+        self.limit = maximum
+        self.active = 0
+        self.successes = 0
         self.until = 0.0
         self.streak = 0
+        self.last_hit = -math.inf
+        self.condition = threading.Condition()
 
-    def wait(self):
-        while True:
-            with self.lock:
+    def __enter__(self):
+        with self.condition:
+            while True:
                 delay = self.until - time.monotonic()
-            if delay <= 0:
-                return
-            time.sleep(min(delay, 1.0))
+                if delay <= 0 and self.active < self.limit:
+                    self.active += 1
+                    return self
+                self.condition.wait(timeout=max(0.05, min(delay, 1.0)) if delay > 0 else 1.0)
 
-    def hit(self):
-        with self.lock:
-            pause = RATE_LIMIT_PAUSE[min(self.streak, len(RATE_LIMIT_PAUSE) - 1)]
-            self.streak += 1
-            self.until = max(self.until, time.monotonic() + pause)
-            return pause
+    def __exit__(self, *exc):
+        with self.condition:
+            self.active -= 1
+            self.condition.notify_all()
+        return False
 
     def ok(self):
-        with self.lock:
+        with self.condition:
             self.streak = 0
+            self.successes += 1
+            if self.successes >= self.GROW_AFTER and self.limit < self.maximum:
+                self.limit += 1
+                self.successes = 0
+            self.condition.notify_all()
+
+    def hit(self):
+        """Register a 429; returns (pause seconds, new limit)."""
+        with self.condition:
+            now = time.monotonic()
+            self.successes = 0
+            if now - self.last_hit > 5:          # a new burst, not a sibling of the last one
+                self.streak += 1
+                self.limit = max(1, min(self.limit, self.active) - 1)
+                pause = RATE_LIMIT_PAUSE[min(self.streak - 1, len(RATE_LIMIT_PAUSE) - 1)]
+                self.until = max(self.until, now + pause)
+                self.last_hit = now
+            return max(0, round(self.until - now)), self.limit
 
 
 # ---------------------------------------------------------------- agents
@@ -178,7 +208,8 @@ def confirm(pair, data, result, generator_source, args):
 # ---------------------------------------------------------------- one attempt
 
 def build_hint(state, strategy, custom):
-    parts = [custom or strategy.prompt]
+    parts = [custom or strategy.prompt,
+             'Пиши кратко: каждая гипотеза и план — одно-два предложения, иначе ответ обрежется.']
     if strategy.key == 'review' and state.findings:
         finding = state.findings[(state.attempts) % len(state.findings)]
         lines = state.pair.candidate.decode('utf-8', errors='replace').splitlines()
@@ -197,20 +228,32 @@ def build_hint(state, strategy, custom):
     return ' '.join(parts)
 
 
-def attempt_job(state, strategy, custom, args, cooldown, campaign):
+def shown_hint(state, strategy, custom):
+    """The hint as printed: strategy text, reviewer finding, note about the attempt digest."""
+    text = custom or strategy.prompt
+    if strategy.key == 'review' and state.findings:
+        finding = state.findings[state.attempts % len(state.findings)]
+        text += f' | находка ревьюера: строка {finding.get("line")}: {finding.get("explanation", "")[:200]}'
+    if state.log:
+        text += f' | + сводка {min(len(state.log), 4)} прошлых попыток'
+    return text
+
+
+def attempt_job(state, strategy, custom, args, gate, campaign):
     pair = state.pair
     hint = build_hint(state, strategy, custom)
     event = {'pair': pair.id, 'mock': False, 'hint': custom or strategy.prompt, 'strategy': strategy.key,
              'kind': strategy.kind, 'response_format': strategy.response_format}
     started = time.monotonic()
     generator_source = ''
-    cooldown.wait()
     try:
         max_tokens = 6144 if strategy.response_format == 'generator' else 4096
-        data, hypothesis = provider.generate(pair, False, args.timeout, max_tokens, hint,
-                                             strategy.response_format, focus=strategy.focus,
-                                             temperature=args.temperature)
-        cooldown.ok()
+        with gate:
+            started = time.monotonic()
+            data, hypothesis = provider.generate(pair, False, args.timeout, max_tokens, hint,
+                                                 strategy.response_format, focus=strategy.focus,
+                                                 temperature=args.temperature)
+        gate.ok()
         if strategy.response_format == 'generator':
             generator_source = data.decode('utf-8', errors='replace')
             event['generator'] = generator_source
@@ -220,12 +263,14 @@ def attempt_job(state, strategy, custom, args, cooldown, campaign):
         text = str(error)
         history.provider_event(campaign, {**event, 'verdict': 'provider_error', 'reason': text})
         if text.startswith('HTTP 429'):
-            return Outcome('rate_limited', pair.id, strategy, reason=f'пауза {cooldown.hit()} с')
+            pause, limit = gate.hit()
+            return Outcome('rate_limited', pair.id, strategy,
+                           reason=f'пауза {pause} с, одновременных запросов теперь {limit}')
         verdict = 'format_error' if isinstance(error, provider.CompletionFormatError) else 'provider_error'
         if verdict == 'provider_error' and 'генератор' in text.lower():
             verdict = 'generator_error'
         return Outcome('attempt', pair.id, strategy, verdict, text[:200], seconds=time.monotonic() - started,
-                       fatal=text if text.startswith(FATAL_HTTP) else '')
+                       fatal=text if text.startswith(FATAL_HTTP) else '', hint=shown_hint(state, strategy, custom))
     except runner.Unavailable as error:
         return Outcome('attempt', pair.id, strategy, 'infrastructure', str(error), fatal=str(error))
     except (ValueError, OSError, UnicodeError) as error:      # e.g. generator printed more than 15 MiB
@@ -238,11 +283,12 @@ def attempt_job(state, strategy, custom, args, cooldown, campaign):
     if verdict == 'running' or result.get('duplicate'):
         verdict = 'duplicate'          # the same bytes were (or are being) checked by another attempt
     outcome = Outcome('attempt', pair.id, strategy, verdict, result.get('reason', ''), hypothesis,
-                      time.monotonic() - started, data, result)
+                      time.monotonic() - started, data, result, hint=shown_hint(state, strategy, custom))
     if result.get('infrastructure'):
         outcome.fatal = result.get('reason', 'Среда запуска недоступна')
     if verdict == 'candidate' and not state.done:
-        outcome.confirmation = confirm(pair, data, result, generator_source, args)
+        with gate:
+            outcome.confirmation = confirm(pair, data, result, generator_source, args)
     return outcome
 
 
@@ -274,7 +320,7 @@ class Hunt:
     def __init__(self, args):
         self.args = args
         self.console = Console()
-        self.cooldown = Cooldown()
+        self.gate = Gate(args.workers)
         self.campaign = args.state
         self.archive = Archive(args.archive)
         self.rng = strategies.new_rng(args.seed)
@@ -329,7 +375,7 @@ class Hunt:
             if not self.args.no_review and state.findings is None and not state.reviewing:
                 state.reviewing = True
                 return ('review', state)
-            if state.in_flight >= cap or state.attempts + state.in_flight >= self.args.attempts:
+            if state.in_flight >= cap or (self.args.attempts and state.attempts + state.in_flight >= self.args.attempts):
                 continue
             custom = state.custom.pop(0) if state.custom else None
             strategy = strategies.choose(state.pair, self.rng, state.findings or (), state.recent, self.args.focus)
@@ -349,7 +395,8 @@ class Hunt:
         with ThreadPoolExecutor(self.args.workers) as pool:
             try:
                 while True:
-                    while len(futures) < self.args.workers and time.monotonic() < deadline:
+                    # Keep one job more than the current Qwen limit: it does its local check meanwhile.
+                    while len(futures) < min(self.args.workers, self.gate.limit + 1) and time.monotonic() < deadline:
                         job = self.next_job(states, futures)
                         if job is None:
                             break
@@ -359,7 +406,7 @@ class Hunt:
                             _, state, strategy, custom = job
                             state.in_flight += 1
                             future = pool.submit(attempt_job, state, strategy, custom, self.args,
-                                                 self.cooldown, self.campaign)
+                                                 self.gate, self.campaign)
                         futures[future] = job
                     if not futures:
                         if time.monotonic() >= deadline:
@@ -393,11 +440,12 @@ class Hunt:
         if cache.is_file():
             return Outcome('review', state.pair.id, findings=json.loads(cache.read_text(encoding='utf-8')),
                            reason='из кэша')
-        self.cooldown.wait()
-        findings, error = review_agent(state.pair, self.args)
+        with self.gate:
+            findings, error = review_agent(state.pair, self.args)
         if error.startswith('HTTP 429'):
-            self.cooldown.hit()
+            self.gate.hit()
             return Outcome('review', state.pair.id, findings=None, reason=error)
+        self.gate.ok()
         if not error:
             cache.parent.mkdir(parents=True, exist_ok=True)
             cache.write_text(json.dumps(findings, ensure_ascii=False, indent=1), encoding='utf-8')
@@ -415,6 +463,8 @@ class Hunt:
             what = f'{len(outcome.findings)} подозрительных мест' if outcome.findings else 'замечаний нет'
             extra = f' ({outcome.reason})' if outcome.reason else ''
             self.console.line(f'{state.pair.id:<5} ревью: {what}{extra}')
+            for finding in outcome.findings:
+                self.console.line(f'{" " * 16}строка {finding.get("line")}: {finding.get("explanation", "")[:200]}')
             return
         state.in_flight -= 1
         if outcome.kind == 'rate_limited':
@@ -451,7 +501,7 @@ class Hunt:
             else:
                 self.console.line(f'{state.pair.id:<5}   ? нужна ручная проверка: {reason}')
                 state.note = f'есть кандидат на ручную проверку: {outcome.result.get("candidate")}'
-        if not state.done and state.attempts >= self.args.attempts and state.in_flight == 0:
+        if not state.done and self.args.attempts and state.attempts >= self.args.attempts and state.in_flight == 0:
             state.done = 'exhausted'
 
     def flush_submission(self, wait=False):
@@ -480,7 +530,7 @@ class Hunt:
         todo = [k for k, s in states.items() if not s.done]
         skipped = {k: s.note for k, s in states.items() if s.done}
         self.console.line(f'Архив: {self.args.archive} · пар в поиске: {len(todo)} · потоков: {self.args.workers} · '
-                          f'попыток на пару: {self.args.attempts} · ревьюер: {"нет" if self.args.no_review else "да"} · '
+                          f'попыток на пару: {self.args.attempts or "без лимита, до находки"} · ревьюер: {"нет" if self.args.no_review else "да"} · '
                           f'отправка: {"да" if self.args.submit else "нет"}' +
                           (f' · фокус: {self.args.focus}' if self.args.focus else ''))
         for key, note in skipped.items():
@@ -489,7 +539,7 @@ class Hunt:
             self.console.line('Ищу: ' + ', '.join(todo))
 
     def print_attempt(self, state, outcome):
-        verdict = {'match': 'совпало', 'candidate': '★ РАСХОЖДЕНИЕ', 'invalid_input': 'вход недопустим',
+        verdict = {'match': 'не сломалось (ответы совпали)', 'candidate': '★ РАСХОЖДЕНИЕ', 'invalid_input': 'вход недопустим',
                    'duplicate': 'повтор уже проверенного входа',
                    'format_error': 'плохой ответ Qwen', 'provider_error': 'ошибка API',
                    'generator_error': 'генератор упал', 'inconclusive': 'неясно'}.get(outcome.verdict, outcome.verdict)
@@ -500,11 +550,16 @@ class Hunt:
         detail = outcome.reason if outcome.verdict != 'match' else ''
         self.console.line(f'{state.pair.id:<5} #{state.attempts:<2} {outcome.strategy.label:<28} {verdict}{timing}'
                           f' · {outcome.seconds:.0f} с' + (f' — {detail[:140]}' if detail else ''))
+        if not self.args.quiet:
+            pad = ' ' * 16
+            self.console.line(f'{pad}подсказка: {outcome.hint}')
+            if outcome.hypothesis:
+                self.console.line(f'{pad}гипотеза Qwen: {" ".join(outcome.hypothesis.split())[:300]}')
 
     def print_status(self, states, running):
         counts = Counter(s.done or 'ищем' for s in states.values())
         self.console.line(f'── {self.console.elapsed() / 60:.1f} мин · попыток {self.stats["attempts"]} '
-                          f'(в работе {running}) · найдено {counts["found"]} · ищем {counts["ищем"]} · '
+                          f'(в работе {running}, лимит Qwen {self.gate.limit}) · найдено {counts["found"]} · ищем {counts["ищем"]} · '
                           f'взломано ранее {counts["hacked"]} · исчерпано {counts["exhausted"]} · '
                           f'отправок {self.submissions}')
 
@@ -541,7 +596,8 @@ def parser():
     root.add_argument('pairs', nargs='*', help='ID пар (по умолчанию все); all — тоже все')
     root.add_argument('--workers', type=int, default=int(os.environ.get('HUNT_WORKERS', 6)),
                       help='параллельных запросов к Qwen (по умолчанию 6)')
-    root.add_argument('--attempts', type=int, default=12, help='попыток генерации на пару (по умолчанию 12)')
+    root.add_argument('--attempts', type=int, default=12,
+                      help='попыток генерации на пару (по умолчанию 12; 0 — без лимита, пока не найдём)')
     root.add_argument('--minutes', type=float, default=0, help='общий лимит времени, 0 — без лимита')
     root.add_argument('--focus', choices=strategies.KINDS, help='искать в основном WA, TL или RE')
     root.add_argument('--hint', action='append', default=[], help='своя подсказка; используется первой, можно несколько')
@@ -549,6 +605,7 @@ def parser():
     root.add_argument('--timeout', type=float, default=150, help='таймаут одного запроса к Qwen, с')
     root.add_argument('--seed', type=int, help='seed выбора стратегий для воспроизводимости')
     root.add_argument('--no-review', action='store_true', help='не запускать агента-ревьюера')
+    root.add_argument('--quiet', action='store_true', help='не печатать подсказку и гипотезу под каждой попыткой')
     root.add_argument('--no-skip-hacked', action='store_true', help='искать и по парам, уже засчитанным тест-системой')
     root.add_argument('--submit', action='store_true', help='сразу отправлять подтверждённые контртесты через client.py')
     root.add_argument('--submit-interval', type=float, default=31, help='минимум секунд между отправками (сервер: 30)')
@@ -564,8 +621,8 @@ def main(argv=None):
     if args.strategies:
         print(strategies.describe_pool())
         return 0
-    if not 1 <= args.workers <= 32 or not 1 <= args.attempts <= 200:
-        parser().error('--workers 1–32, --attempts 1–200')
+    if not 1 <= args.workers <= 32 or not 0 <= args.attempts <= 1000:
+        parser().error('--workers 1–32, --attempts 0–1000 (0 — без лимита)')
     args.archive, args.state = Path(args.archive), Path(args.state).resolve()
     token = PROJECT / '.secrets/participant.token'
     for candidate in (DATA / 'participant.token', DATA / 'private' / 'participant.token'):
